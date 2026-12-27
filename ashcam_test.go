@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -740,6 +742,528 @@ func TestStrings(t *testing.T) {
 	}
 }
 
+func TestDownload(t *testing.T) {
+	client, srv := newTestClient(t, response{status: 522}, response{body: "jpeg-data"})
+
+	data, err := client.Download(t.Context(), client.baseURL+"/images/webcams//a/1.jpg")
+	if err != nil || string(data) != "jpeg-data" || len(srv.requests) != 2 {
+		t.Fatalf("got %q, error %v after %d requests", data, err, len(srv.requests))
+	}
+	req := srv.requests[1]
+	if req.Method != http.MethodGet || req.URL.Path != "/images/webcams//a/1.jpg" || req.Header.Get("username") != "user" {
+		t.Errorf("got %s %s as %q", req.Method, req.URL.Path, req.Header.Get("username"))
+	}
+
+	// Credentials stay with the API, even for a host that only starts like it.
+	var header http.Header
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { header = r.Header }))
+	defer other.Close()
+	elsewhere := NewClient(WithBaseURL(other.URL[:len(other.URL)-1]), WithCredentials("user", "pass"))
+	if _, err := elsewhere.Download(t.Context(), other.URL+"/1.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	if header.Get("username") != "" || header.Get("password") != "" {
+		t.Errorf("credentials sent to another host: %v", header)
+	}
+
+	client, _ = newTestClient(t, response{status: http.StatusNotFound})
+	if _, err := client.Download(t.Context(), client.baseURL+"/missing.jpg"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("got error %v, want ErrNotFound", err)
+	}
+}
+
+// archive is a fake API serving the images of one webcam, taken at times.
+type archive struct {
+	times []int64
+	// first is the webcam's firstImageTimestamp, 0 for one without images.
+	first int64
+	// on runs before the nth image request is answered, and can make it fail.
+	on func(a *archive, n int) (fail bool)
+
+	ranges [][2]int64
+	paths  []string
+}
+
+func (a *archive) client(t *testing.T) *Client {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.paths = append(a.paths, r.URL.Path)
+		if r.URL.Path == "/webcamApi/webcam/cam" {
+			fmt.Fprintf(w, `{"webcam":{"webcamCode":"cam","firstImageTimestamp":%d}}`, a.first)
+			return
+		}
+
+		var from, to int64
+		var order string
+		var limit int
+		if _, err := fmt.Sscanf(strings.ReplaceAll(r.URL.Path, "/", " "), " imageApi webcam cam %d %d %s %d", &from, &to, &order, &limit); err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		a.ranges = append(a.ranges, [2]int64{from, to})
+		if a.on != nil && a.on(a, len(a.ranges)) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		var matched []int64
+		for _, ts := range a.times {
+			if ts >= from && ts <= to {
+				matched = append(matched, ts)
+			}
+		}
+		slices.Sort(matched)
+		if order == "newestFirst" {
+			slices.Reverse(matched)
+		}
+		if limit > 0 {
+			matched = matched[:min(limit, len(matched))]
+		}
+
+		var body strings.Builder
+		body.WriteString(`{"images":[`)
+		for i, ts := range matched {
+			if i > 0 {
+				body.WriteString(",")
+			}
+			fmt.Fprintf(&body, `{"imageId":%d,"imageTimestamp":%d}`, ts, ts)
+		}
+		body.WriteString("]}")
+		w.Write([]byte(body.String()))
+	}))
+	t.Cleanup(srv.Close)
+
+	return NewClient(WithBaseURL(srv.URL))
+}
+
+func collect(t *testing.T, seq func(func(Image, error) bool)) []int64 {
+	t.Helper()
+
+	var times []int64
+	for image, err := range seq {
+		if err != nil {
+			t.Fatal(err)
+		}
+		times = append(times, image.Time.Unix())
+	}
+	return times
+}
+
+func TestImagesSeq(t *testing.T) {
+	const day = 24 * 60 * 60
+	const lo, hi = 1_000_000, 1_000_000 + 10*day
+
+	// Images on every bound a stretch can have, and on both ends of the range.
+	times := []int64{lo - 1, lo, lo + 1, lo + day - 1, lo + day, lo + 3*day - 1, lo + 3*day, lo + 5*day, hi - 3*day, hi - 3*day + 1, hi - day, hi - day + 1, hi - 1, hi, hi + 1}
+	inRange := times[1 : len(times)-1]
+	query := ImageQuery{Since: time.Unix(lo, 0), Until: time.Unix(hi, 0)}
+
+	t.Run("newest first", func(t *testing.T) {
+		a := &archive{times: times}
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", query))
+
+		want := slices.Clone(inRange)
+		slices.Reverse(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("got  %v\nwant %v", got, want)
+		}
+		// Each stretch is twice the one before as long as they are quiet.
+		wantRanges := [][2]int64{{hi - day + 1, hi}, {hi - 3*day + 1, hi - day}, {hi - 7*day + 1, hi - 3*day}, {lo, hi - 7*day}}
+		if !slices.Equal(a.ranges, wantRanges) {
+			t.Errorf("got ranges  %v\nwant ranges %v", a.ranges, wantRanges)
+		}
+		if slices.Contains(a.paths, "/webcamApi/webcam/cam") {
+			t.Error("the webcam was fetched although the query has a Since")
+		}
+	})
+
+	t.Run("oldest first", func(t *testing.T) {
+		a := &archive{times: times}
+		query := query
+		query.OldestFirst = true
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", query))
+
+		if !slices.Equal(got, inRange) {
+			t.Errorf("got  %v\nwant %v", got, inRange)
+		}
+		wantRanges := [][2]int64{{lo, lo + day - 1}, {lo + day, lo + 3*day - 1}, {lo + 3*day, lo + 7*day - 1}, {lo + 7*day, hi}}
+		if !slices.Equal(a.ranges, wantRanges) {
+			t.Errorf("got ranges  %v\nwant ranges %v", a.ranges, wantRanges)
+		}
+		if !strings.HasSuffix(a.paths[0], "/oldestFirst/0") {
+			t.Errorf("got path %s", a.paths[0])
+		}
+	})
+
+	t.Run("limit", func(t *testing.T) {
+		for limit, wantRequests := range map[int]int{1: 1, 3: 1, 4: 2, 5: 2, 6: 3} {
+			a := &archive{times: times}
+			query := query
+			query.Limit = limit
+			got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", query))
+			if len(got) != limit || got[0] != hi || len(a.ranges) != wantRequests {
+				t.Errorf("limit %d: got %v in %d requests, want %d", limit, got, len(a.ranges), wantRequests)
+			}
+		}
+	})
+
+	t.Run("stopped", func(t *testing.T) {
+		a := &archive{times: times}
+		for range a.client(t).ImagesSeq(t.Context(), "cam", query) {
+			break
+		}
+		if len(a.ranges) != 1 {
+			t.Errorf("got %d requests after stopping at the first image, want 1", len(a.ranges))
+		}
+	})
+
+	t.Run("from the first image", func(t *testing.T) {
+		a := &archive{times: times, first: lo - 1}
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", ImageQuery{Until: time.Unix(lo+day, 0), OldestFirst: true}))
+
+		if !slices.Equal(got, times[:5]) {
+			t.Errorf("got %v, want %v", got, times[:5])
+		}
+		if want := [][2]int64{{lo - 1, lo + day - 2}, {lo + day - 1, lo + day}}; !slices.Equal(a.ranges, want) {
+			t.Errorf("got ranges %v, want %v", a.ranges, want)
+		}
+	})
+
+	t.Run("until now", func(t *testing.T) {
+		now := time.Now().Unix()
+		a := &archive{times: []int64{now - 30, now + 3600}}
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", ImageQuery{Since: time.Unix(now-60, 0)}))
+		if !slices.Equal(got, []int64{now - 30}) || a.ranges[0][0] != now-60 || a.ranges[0][1] < now || a.ranges[0][1] > now+5 {
+			t.Errorf("got %v from %v", got, a.ranges)
+		}
+	})
+
+	t.Run("webcam without images", func(t *testing.T) {
+		a := &archive{}
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", ImageQuery{Until: time.Unix(hi, 0)}))
+		if len(got) != 0 || !slices.Equal(a.ranges, [][2]int64{{0, hi}}) {
+			t.Errorf("got %v from %v, want nothing from a single request", got, a.ranges)
+		}
+	})
+
+	t.Run("empty range", func(t *testing.T) {
+		a := &archive{times: times}
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", ImageQuery{Since: time.Unix(hi, 0), Until: time.Unix(lo, 0)}))
+		if len(got) != 0 || len(a.ranges) != 0 {
+			t.Errorf("got %v from %v", got, a.ranges)
+		}
+
+		got = collect(t, a.client(t).ImagesSeq(t.Context(), "cam", ImageQuery{Since: time.Unix(hi, 0), Until: time.Unix(hi, 0)}))
+		if !slices.Equal(got, []int64{hi}) {
+			t.Errorf("got %v for a range of one second, want %d", got, hi)
+		}
+	})
+
+	t.Run("busy and quiet stretches", func(t *testing.T) {
+		a := &archive{}
+		// 5001 images in the first day, 500 in the half day after it.
+		for i := range int64(5001) {
+			a.times = append(a.times, lo+i)
+		}
+		for i := range int64(500) {
+			a.times = append(a.times, lo+day+i)
+		}
+		query := query
+		query.OldestFirst = true
+		got := collect(t, a.client(t).ImagesSeq(t.Context(), "cam", query))
+
+		if !slices.Equal(got, a.times) {
+			t.Errorf("got %d images, want the %d of the archive in order", len(got), len(a.times))
+		}
+		// Halved after the busy day, kept after 500 images, doubled after none.
+		want := [][2]int64{{lo, lo + day - 1}, {lo + day, lo + day + day/2 - 1}, {lo + day + day/2, lo + 2*day - 1}, {lo + 2*day, lo + 3*day - 1}, {lo + 3*day, lo + 5*day - 1}, {lo + 5*day, lo + 9*day - 1}, {lo + 9*day, hi}}
+		if !slices.Equal(a.ranges, want) {
+			t.Errorf("got ranges  %v\nwant ranges %v", a.ranges, want)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		for from, wantImages := range map[int]int{1: 0, 2: 3} {
+			a := &archive{times: times, on: func(_ *archive, n int) bool { return n >= from }}
+
+			var images, failures int
+			var last error
+			for _, err := range a.client(t).ImagesSeq(t.Context(), "cam", query) {
+				if last = err; err != nil {
+					failures++
+					continue
+				}
+				images++
+			}
+			if !errors.Is(last, ErrRejected) || failures != 1 || images != wantImages || len(a.ranges) != from {
+				t.Errorf("failing from request %d: got %d images and %d failures in %d requests, the last error %v", from, images, failures, len(a.ranges), last)
+			}
+		}
+
+		a := &archive{}
+		client := a.client(t)
+		client.baseURL += "/nowhere"
+		var errs []error
+		for image, err := range client.ImagesSeq(t.Context(), "cam", ImageQuery{}) {
+			if errs = append(errs, err); err == nil {
+				t.Errorf("got image %+v from an API that fails", image)
+			}
+		}
+		if len(errs) != 1 || !errors.Is(errs[0], ErrNotFound) || len(a.paths) != 1 {
+			t.Errorf("got errors %v after %d requests, want ErrNotFound after 1", errs, len(a.paths))
+		}
+	})
+}
+
+func TestWatch(t *testing.T) {
+	const newest = 1_000_000
+	publish := func(at map[int][]int64) func(*archive, int) bool {
+		return func(a *archive, n int) bool {
+			a.times = append(a.times, at[n]...)
+			return false
+		}
+	}
+
+	t.Run("new images", func(t *testing.T) {
+		a := &archive{
+			times: []int64{newest - 60, newest},
+			on:    publish(map[int][]int64{2: {newest + 30, newest + 20}, 4: {newest + 40}}),
+		}
+
+		var got []int64
+		for image, err := range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got = append(got, image.Time.Unix()); len(got) == 3 {
+				break
+			}
+		}
+
+		if want := []int64{newest + 20, newest + 30, newest + 40}; !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		if len(a.ranges) != 4 || !strings.HasSuffix(a.paths[0], "/newestFirst/1") || !strings.HasSuffix(a.paths[1], "/oldestFirst/0") {
+			t.Fatalf("got requests %v", a.paths)
+		}
+		// Each check starts right after the last image seen.
+		if a.ranges[0][0] != 0 || a.ranges[1][0] != newest+1 || a.ranges[2][0] != newest+31 || a.ranges[3][0] != newest+31 {
+			t.Errorf("got ranges %v", a.ranges)
+		}
+	})
+
+	t.Run("webcam without images", func(t *testing.T) {
+		start := time.Now().Unix()
+		a := &archive{on: func(a *archive, n int) bool {
+			if n > 1 {
+				a.times = []int64{start - 1, time.Now().Unix()}
+			}
+			return false
+		}}
+
+		for image, err := range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
+			if err != nil || image.Time.Unix() < start {
+				t.Errorf("got image of %s, error %v", image.Time, err)
+			}
+			break
+		}
+		if since := a.ranges[1][0]; since < start || since > start+5 {
+			t.Errorf("watching from %d, want from now, %d", since, start)
+		}
+	})
+
+	t.Run("a failed check doesn't end it", func(t *testing.T) {
+		a := &archive{times: []int64{newest}}
+		a.on = func(a *archive, n int) bool {
+			a.times = append(a.times, map[int][]int64{2: {newest + 20}, 4: {newest + 30}}[n]...)
+			return n == 3
+		}
+
+		var got []string
+		for image, err := range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
+			if err != nil {
+				got = append(got, fmt.Sprint(errors.Is(err, ErrRejected), image.ID))
+				continue
+			}
+			if got = append(got, fmt.Sprint(image.ID)); len(got) == 3 {
+				break
+			}
+		}
+		if want := []string{fmt.Sprint(newest + 20), "true 0", fmt.Sprint(newest + 30)}; !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		if a.ranges[3][0] != newest+21 {
+			t.Errorf("got ranges %v", a.ranges)
+		}
+	})
+
+	t.Run("stopped on a failed check", func(t *testing.T) {
+		a := &archive{times: []int64{newest}, on: func(_ *archive, n int) bool { return n >= 2 }}
+		for range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
+			break
+		}
+		if len(a.ranges) != 2 {
+			t.Errorf("got %d requests, want 2", len(a.ranges))
+		}
+	})
+
+	t.Run("a failed first check ends it", func(t *testing.T) {
+		a := &archive{on: func(*archive, int) bool { return true }}
+		var errs []error
+		for _, err := range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
+			errs = append(errs, err)
+		}
+		if len(errs) != 1 || !errors.Is(errs[0], ErrRejected) || len(a.ranges) != 1 {
+			t.Errorf("got errors %v after %d requests", errs, len(a.ranges))
+		}
+	})
+
+	t.Run("until the context is done", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		a := &archive{times: []int64{newest}, on: publish(map[int][]int64{2: {newest + 20}})}
+		images := 0
+		for _, err := range a.client(t).Watch(ctx, "cam", time.Millisecond) {
+			if err != nil {
+				t.Error(err)
+			}
+			images++
+			cancel()
+		}
+		if images != 1 {
+			t.Errorf("got %d images, want 1", images)
+		}
+
+		// Done in the middle of a check, there is nothing to report.
+		ctx, cancel = context.WithCancel(t.Context())
+		a = &archive{times: []int64{newest}, on: func(_ *archive, n int) bool {
+			if n == 2 {
+				cancel()
+			}
+			return n == 2
+		}}
+		for image, err := range a.client(t).Watch(ctx, "cam", time.Millisecond) {
+			t.Errorf("got image %+v, error %v", image, err)
+		}
+		if len(a.ranges) != 2 {
+			t.Errorf("got %d requests, want 2", len(a.ranges))
+		}
+	})
+
+	t.Run("at the given interval", func(t *testing.T) {
+		a := &archive{times: []int64{newest}, on: publish(map[int][]int64{3: {newest + 20}})}
+		start := time.Now()
+		for range a.client(t).Watch(t.Context(), "cam", 40*time.Millisecond) {
+			break
+		}
+		if elapsed := time.Since(start); elapsed < 80*time.Millisecond || elapsed > 2*time.Second {
+			t.Errorf("two checks took %s, want about 80ms", elapsed)
+		}
+	})
+}
+
+func TestDistance(t *testing.T) {
+	tests := []struct {
+		lat1, long1, lat2, long2, want float64
+	}{
+		{0, 0, 0, 0, 0},
+		{0, 0, 0, 1, 111.19492664455873},
+		{19.4, -155.3, 19.5, -155.3, 11.11949266445603},
+		{48.8566, 2.3522, 51.5074, -0.1278, 343.55606034104164},
+		{-33.8688, 151.2093, 35.6762, 139.6503, 7825.818616516158},
+	}
+	for _, test := range tests {
+		for _, got := range []float64{
+			Webcam{Latitude: test.lat1, Longitude: test.long1}.DistanceTo(test.lat2, test.long2),
+			Webcam{Latitude: test.lat2, Longitude: test.long2}.DistanceTo(test.lat1, test.long1),
+		} {
+			if math.Abs(got-test.want) > 1e-6 {
+				t.Errorf("got %f km between %v,%v and %v,%v, want %f", got, test.lat1, test.long1, test.lat2, test.long2, test.want)
+			}
+		}
+	}
+}
+
+func TestNear(t *testing.T) {
+	codes := func(webcams []Webcam) []string {
+		var codes []string
+		for _, w := range webcams {
+			codes = append(codes, w.Code)
+		}
+		return codes
+	}
+
+	webcams := []Webcam{
+		{Code: "far", Latitude: 20.4, Longitude: -155.3},
+		{Code: "close", Latitude: 19.5, Longitude: -155.3},
+		{Code: "nowhere"},
+		{Code: "there", Latitude: 19.4, Longitude: -155.3},
+		{Code: "close too", Latitude: 19.25, Longitude: -155.3},
+		{Code: "equator", Longitude: -155.3},
+		{Code: "greenwich", Latitude: 19.4},
+	}
+
+	if got, want := codes(Near(webcams, 19.4, -155.3, 50)), []string{"there", "close", "close too"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := Near(webcams, 19.4, -155.3, 50); got[1].Latitude != 19.5 {
+		t.Errorf("got %+v, want the whole webcam", got[1])
+	}
+	// The radius is inclusive.
+	edge := webcams[0].DistanceTo(19.4, -155.3)
+	if got, want := codes(Near(webcams, 19.4, -155.3, edge)), []string{"there", "close", "close too", "far"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// Only 0,0 stands for no coordinates.
+	if got, want := codes(Near(webcams, 0.01, -155.3, 5)), []string{"equator"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got, want := codes(Near(webcams, 19.4, 0.01, 5)), []string{"greenwich"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := Near(webcams, 0, 0, 1); len(got) != 0 {
+		t.Errorf("got %v at 0,0, want nothing", codes(got))
+	}
+}
+
+func TestVolcanoes(t *testing.T) {
+	webcams := []Webcam{
+		{Code: "b1", VNum: "2", VName: "Mt. B"},
+		{Code: "none", VName: "ignored"},
+		{Code: "z1", VNum: "1", VName: "Zeta"},
+		{Code: "b2", VNum: "2", VName: "Mount B"},
+		{Code: "b3", VNum: "2", VName: "Mount B"},
+		{Code: "a1", VNum: "3", VName: "Alpha"},
+		{Code: "z2", VNum: "1", VName: "Zeta volcano"},
+	}
+
+	want := []Volcano{
+		{VNum: "3", Name: "Alpha", Webcams: []Webcam{webcams[5]}},
+		{VNum: "2", Name: "Mount B", Webcams: []Webcam{webcams[0], webcams[3], webcams[4]}},
+		{VNum: "1", Name: "Zeta", Webcams: []Webcam{webcams[2], webcams[6]}},
+	}
+	if got := Volcanoes(webcams); !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	if got := Volcanoes(nil); len(got) != 0 {
+		t.Errorf("got %+v from no webcam", got)
+	}
+}
+
+func TestSunTimeOfDay(t *testing.T) {
+	sunrise, sunset := time.Unix(1000, 0), time.Unix(2000, 0)
+	for at, want := range map[int64]TimeOfDay{999: Night, 1000: Day, 1500: Day, 1999: Day, 2000: Night, 3000: Night} {
+		if got := (Sun{Time: time.Unix(at, 0), Sunrise: sunrise, Sunset: sunset}).TimeOfDay(); got != want {
+			t.Errorf("at %d: got %s, want %s", at, got, want)
+		}
+	}
+	for _, sun := range []Sun{{}, {Sunrise: sunrise, Sunset: sunset}, {Time: sunrise, Sunset: sunset}, {Time: sunrise, Sunrise: sunrise}} {
+		if got := sun.TimeOfDay(); got != UnknownTimeOfDay {
+			t.Errorf("got %s for %+v, want unknown", got, sun)
+		}
+	}
+}
+
 func TestLive(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping test hitting the live API")
@@ -789,6 +1313,45 @@ func TestLive(t *testing.T) {
 	recent, err := client.RecentImages(ctx, 2)
 	if err != nil || len(recent) != 2 || recent[0].URL == "" || recent[0].WebcamCode == "" {
 		t.Fatalf("got recent images %+v, error %v", recent, err)
+	}
+
+	jpeg, err := client.Download(ctx, images[0].URL)
+	if err != nil || !strings.HasPrefix(string(jpeg), "\xff\xd8") {
+		t.Errorf("got %d bytes starting with %.4q, error %v", len(jpeg), jpeg, err)
+	}
+
+	// All of a webcam's images, a few of them over years.
+	var all []Image
+	for image, err := range client.ImagesSeq(ctx, "akunIsland-N", ImageQuery{OldestFirst: true}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, image)
+	}
+	if len(all) != webcam.ImageTotal || !all[0].Time.Equal(webcam.FirstImage) || !all[len(all)-1].Time.Equal(webcam.LastImage) {
+		t.Errorf("got %d images from %s to %s, want %d from %s to %s", len(all), all[0].Time, all[len(all)-1].Time, webcam.ImageTotal, webcam.FirstImage, webcam.LastImage)
+	}
+
+	latest, err := client.Images(ctx, "kilauea-kw-cam", ImageQuery{Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamed []Image
+	for image, err := range client.ImagesSeq(ctx, "kilauea-kw-cam", ImageQuery{Until: latest[0].Time, Limit: 5}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		streamed = append(streamed, image)
+	}
+	if !reflect.DeepEqual(streamed, latest) {
+		t.Errorf("got streamed images %+v, want %+v", streamed, latest)
+	}
+
+	if near := Near(webcams, 19.421, -155.287, 30); len(near) == 0 || near[0].VName != "Kilauea" {
+		t.Errorf("got webcams %+v near Kilauea", near)
+	}
+	if volcanoes := Volcanoes(webcams); len(volcanoes) < 30 || !slices.ContainsFunc(volcanoes, func(v Volcano) bool { return v.Name == "Kilauea" && len(v.Webcams) > 5 }) {
+		t.Errorf("got %d volcanoes, or Kilauea is not one of them", len(volcanoes))
 	}
 
 	geojson, err := client.WebcamsGeoJSON(ctx, GeoArea{Lat1: 60, Lat2: 70, Long1: -150, Long2: -160})

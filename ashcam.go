@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -139,8 +140,10 @@ type requestBody struct {
 // do sends a single request to path, relative to the client base URL, and
 // returns the response body.
 func (c *Client) do(ctx context.Context, method, path string, body *requestBody) ([]byte, error) {
-	url := c.baseURL + path
+	return c.send(ctx, method, c.baseURL+path, body)
+}
 
+func (c *Client) send(ctx context.Context, method, url string, body *requestBody) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = body.reader
@@ -155,7 +158,8 @@ func (c *Client) do(ctx context.Context, method, path string, body *requestBody)
 		req.Header.Set("Content-Type", body.contentType)
 	}
 
-	if c.username != "" {
+	// Image URLs are absolute, the credentials must not follow them elsewhere.
+	if c.username != "" && strings.HasPrefix(url, c.baseURL+"/") {
 		req.Header.Set("username", c.username)
 		req.Header.Set("password", c.password)
 	}
@@ -186,15 +190,15 @@ func (c *Client) do(ctx context.Context, method, path string, body *requestBody)
 	return data, nil
 }
 
-// read GETs path, up to three times: a transport error or a status above 500
+// read GETs url, up to three times: a transport error or a status above 500
 // is what the API's outages look like, anything else is final.
-func (c *Client) read(ctx context.Context, path string) ([]byte, error) {
+func (c *Client) read(ctx context.Context, url string) ([]byte, error) {
 	var (
 		data []byte
 		err  error
 	)
 	for range 3 {
-		data, err = c.do(ctx, http.MethodGet, path, nil)
+		data, err = c.send(ctx, http.MethodGet, url, nil)
 		apiErr, isAPIErr := errors.AsType[*APIError](err)
 		if err == nil || ctx.Err() != nil || (isAPIErr && apiErr.StatusCode <= http.StatusInternalServerError) {
 			break
@@ -206,7 +210,7 @@ func (c *Client) read(ctx context.Context, path string) ([]byte, error) {
 func get[T any](ctx context.Context, c *Client, path string) (T, error) {
 	var v T
 
-	data, err := c.read(ctx, path)
+	data, err := c.read(ctx, c.baseURL+path)
 	if err != nil {
 		return v, err
 	}

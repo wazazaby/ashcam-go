@@ -125,6 +125,19 @@ type Sun struct {
 	Sunset  time.Time
 }
 
+// TimeOfDay tells whether Time falls between Sunrise and Sunset. It is the
+// fallback for the images the API gives no [Image.TimeOfDay] for, and tells
+// whether it is currently day at a webcam.
+func (s Sun) TimeOfDay() TimeOfDay {
+	switch {
+	case s.Time.IsZero() || s.Sunrise.IsZero() || s.Sunset.IsZero():
+		return UnknownTimeOfDay
+	case !s.Time.Before(s.Sunrise) && s.Time.Before(s.Sunset):
+		return Day
+	}
+	return Night
+}
+
 func (s *Sun) UnmarshalJSON(b []byte) error {
 	var wire struct {
 		Timezone string `json:"timezone"`

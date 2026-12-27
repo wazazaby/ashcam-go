@@ -10,7 +10,7 @@ import (
 // [WithCredentials]. It returns an error wrapping [ErrNotAuthorized] when it
 // doesn't.
 func (c *Client) AuthCheck(ctx context.Context) error {
-	_, err := c.read(ctx, "/authcheck")
+	_, err := c.read(ctx, c.baseURL+"/authcheck")
 	return err
 }
 

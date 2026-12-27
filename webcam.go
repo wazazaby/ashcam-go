@@ -1,11 +1,14 @@
 package ashcam
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -118,6 +121,77 @@ func (c *Client) Webcams(ctx context.Context) ([]Webcam, error) {
 	return res.Webcams, err
 }
 
+// DistanceTo returns the distance in kilometers between the webcam and a point.
+func (w Webcam) DistanceTo(latitude, longitude float64) float64 {
+	const earthRadius = 6371
+	rad := func(deg float64) float64 { return deg * math.Pi / 180 }
+
+	// Haversine formula.
+	dLat, dLong := rad(latitude-w.Latitude), rad(longitude-w.Longitude)
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(rad(w.Latitude))*math.Cos(rad(latitude))*math.Sin(dLong/2)*math.Sin(dLong/2)
+	return 2 * earthRadius * math.Asin(math.Sqrt(a))
+}
+
+// Near returns the webcams within radius kilometers of a point, nearest
+// first. It is the precise alternative to [Client.WebcamsGeoJSON], to apply to
+// what [Client.Webcams] returns. Webcams without coordinates are left out.
+func Near(webcams []Webcam, latitude, longitude, radius float64) []Webcam {
+	var near []Webcam
+	for _, w := range webcams {
+		located := w.Latitude != 0 || w.Longitude != 0
+		if located && w.DistanceTo(latitude, longitude) <= radius {
+			near = append(near, w)
+		}
+	}
+	slices.SortStableFunc(near, func(a, b Webcam) int {
+		return cmp.Compare(a.DistanceTo(latitude, longitude), b.DistanceTo(latitude, longitude))
+	})
+	return near
+}
+
+// Volcano is a volcano and the webcams looking at it, see [Volcanoes].
+type Volcano struct {
+	VNum    string
+	Name    string
+	Webcams []Webcam
+}
+
+// Volcanoes groups webcams by the volcano they look at, sorted by name. The
+// webcams looking at no volcano are left out.
+//
+// The catalog doesn't always spell a volcano the same way - Mount Rainier is
+// also Mt. Rainier - so Name is the spelling most of its webcams use.
+func Volcanoes(webcams []Webcam) []Volcano {
+	var volcanoes []Volcano
+	index := make(map[string]int)
+	for _, w := range webcams {
+		if w.VNum == "" {
+			continue
+		}
+		i, ok := index[w.VNum]
+		if !ok {
+			i = len(volcanoes)
+			index[w.VNum] = i
+			volcanoes = append(volcanoes, Volcano{VNum: w.VNum})
+		}
+		volcanoes[i].Webcams = append(volcanoes[i].Webcams, w)
+	}
+
+	for i, v := range volcanoes {
+		spellings := make(map[string]int)
+		for _, w := range v.Webcams {
+			spellings[w.VName]++
+			if n, best := spellings[w.VName], spellings[volcanoes[i].Name]; n > best {
+				volcanoes[i].Name = w.VName
+			}
+		}
+	}
+
+	slices.SortFunc(volcanoes, func(a, b Volcano) int { return cmp.Compare(a.Name, b.Name) })
+	return volcanoes
+}
+
 // GeoArea is the bounding box of a [Client.WebcamsGeoJSON] query. The API
 // treats an omitted bound as 0, so the zero GeoArea selects the handful of
 // webcams sitting at the origin rather than all of them.
@@ -136,7 +210,7 @@ func (c *Client) WebcamsGeoJSON(ctx context.Context, area GeoArea) ([]byte, erro
 	format := func(f float64) string {
 		return strconv.FormatFloat(f, 'f', -1, 64)
 	}
-	return c.read(ctx, "/webcamApi/geojson?lat1="+format(area.Lat1)+"&lat2="+format(area.Lat2)+
+	return c.read(ctx, c.baseURL+"/webcamApi/geojson?lat1="+format(area.Lat1)+"&lat2="+format(area.Lat2)+
 		"&long1="+format(area.Long1)+"&long2="+format(area.Long2))
 }
 

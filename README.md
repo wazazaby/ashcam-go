@@ -16,6 +16,35 @@ Dates are `time.Time` in UTC, zero when the API has none to give. An image knows
 its `TimeOfDay` (`ashcam.Day`, `ashcam.Night`) and its `Interest`
 (`ashcam.Interesting` when it shows volcanic activity).
 
+A few helpers sit on top of the API:
+
+```go
+// The JPEG behind an image URL, with the same retries as the other reads.
+jpeg, err := client.Download(ctx, images[0].URL)
+
+// A long range a stretch at a time, without loading it whole.
+for image, err := range client.ImagesSeq(ctx, "kilauea-kw-cam", ashcam.ImageQuery{OldestFirst: true}) {
+    if err != nil {
+        return err
+    }
+    ...
+}
+
+// Each new image of a webcam, checking every minute until ctx is done.
+for image, err := range client.Watch(ctx, "kilauea-kw-cam", time.Minute) {
+    ...
+}
+
+// The catalog by volcano, and around a point (30 km here).
+volcanoes := ashcam.Volcanoes(webcams)
+near := ashcam.Near(webcams, 19.421, -155.287, 30)
+
+// Day or night at a webcam right now, from its sunrise and sunset.
+if webcam.Sun.TimeOfDay() == ashcam.Day {
+    ...
+}
+```
+
 Every write and admin endpoint needs credentials:
 
 ```go
@@ -51,8 +80,10 @@ The API is flaky and has a few traps, all verified against the live instances:
   retried. Bring your own `*http.Client` with `WithHTTPClient` for other timeouts.
 - an unknown webcam code or image identifier is answered with an empty 500, not
   a 404. That is `ashcam.ErrRejected`, and it is not retried.
-- `OldestFirst` with a `Limit` is a 500 on the API side, so the client downloads
-  the whole range and cuts it itself. Keep the range short.
+- `OldestFirst` with a `Limit` is a 500 on the API side, so `Images` downloads
+  the whole range and cuts it itself. Keep the range short, or use `ImagesSeq`.
+- 95 webcams have no coordinates, and the API's area query rounds the others to
+  the degree. `Near` works from the exact ones and leaves the 95 out.
 - a webcam without images comes with today as its first and last image dates.
   `Webcam.FirstImage` and `Webcam.LastImage` are zero instead.
 

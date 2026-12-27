@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -79,9 +80,9 @@ type ImageQuery struct {
 	// Limit is the number of images to return, 0 for all of them.
 	Limit int
 	// OldestFirst returns the oldest images first instead of the newest. The
-	// API can't combine it with a Limit, so the client then downloads the
-	// whole range before cutting it: keep the range short, a busy webcam
-	// weighs 13 MB a year.
+	// API can't combine it with a Limit, so [Client.Images] then downloads the
+	// whole range before cutting it, and a busy webcam weighs 13 MB a year:
+	// keep the range short, or use [Client.ImagesSeq].
 	OldestFirst bool
 }
 
@@ -108,6 +109,135 @@ func (c *Client) Images(ctx context.Context, webcamCode string, query ImageQuery
 		res.Images = res.Images[:query.Limit]
 	}
 	return res.Images, nil
+}
+
+// ImagesSeq is [Client.Images] for the ranges too long to load at once: it
+// walks the range a stretch at a time, a day to begin with, and only asks for
+// the next stretch once the images of the current one are consumed. Stopping
+// the iteration stops the requests, and so does reaching query.Limit.
+//
+// A failed request is yielded as the error of a zero [Image] and ends the
+// iteration.
+func (c *Client) ImagesSeq(ctx context.Context, webcamCode string, query ImageQuery) iter.Seq2[Image, error] {
+	return func(yield func(Image, error) bool) {
+		hi := cmp.Or(query.Until, time.Now()).Unix()
+
+		var lo int64
+		if !query.Since.IsZero() {
+			lo = query.Since.Unix()
+		} else {
+			webcam, err := c.Webcam(ctx, webcamCode)
+			if err != nil {
+				yield(Image{}, err)
+				return
+			}
+			if !webcam.FirstImage.IsZero() {
+				lo = webcam.FirstImage.Unix()
+			}
+		}
+
+		// Without a known first image there is nowhere to start walking from,
+		// the whole range is then a single stretch.
+		stretch := int64(24 * 60 * 60)
+		if lo == 0 {
+			stretch = hi + 1
+		}
+
+		yielded := 0
+		for lo <= hi {
+			from, to := lo, min(lo+stretch-1, hi)
+			if !query.OldestFirst {
+				from, to = max(hi-stretch+1, lo), hi
+			}
+
+			images, err := c.Images(ctx, webcamCode, ImageQuery{
+				Since:       time.Unix(from, 0),
+				Until:       time.Unix(to, 0),
+				OldestFirst: query.OldestFirst,
+			})
+			if err != nil {
+				yield(Image{}, err)
+				return
+			}
+			for _, image := range images {
+				if !yield(image, nil) {
+					return
+				}
+				if yielded++; yielded == query.Limit {
+					return
+				}
+			}
+
+			// Both bounds of a range are inclusive.
+			if query.OldestFirst {
+				lo = to + 1
+			} else {
+				hi = from - 1
+			}
+			// Quiet stretches are crossed in bigger steps, busy ones in smaller.
+			switch {
+			case len(images) < 500:
+				stretch *= 2
+			case len(images) > 5000:
+				stretch = max(stretch/2, 1)
+			}
+		}
+	}
+}
+
+// Watch yields the images of a webcam as they are published, checking for new
+// ones every interval, until ctx is done or the iteration is stopped.
+//
+// A failed check is yielded as the error of a zero [Image] and doesn't end the
+// watch, except the first one: it is what an unknown webcam code fails.
+func (c *Client) Watch(ctx context.Context, webcamCode string, interval time.Duration) iter.Seq2[Image, error] {
+	return func(yield func(Image, error) bool) {
+		// Starting from the newest image, not from now, keeps the images taken
+		// before the watch began and published after.
+		newest, err := c.Images(ctx, webcamCode, ImageQuery{Limit: 1})
+		if err != nil {
+			yield(Image{}, err)
+			return
+		}
+		since := time.Now()
+		if len(newest) > 0 {
+			since = newest[0].Time.Add(time.Second)
+		}
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			images, err := c.Images(ctx, webcamCode, ImageQuery{Since: since, OldestFirst: true})
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if !yield(Image{}, err) {
+					return
+				}
+				continue
+			}
+			for _, image := range images {
+				if !yield(image, nil) {
+					return
+				}
+				since = image.Time.Add(time.Second)
+			}
+		}
+	}
+}
+
+// Download returns the content of an image, a JPEG, from its URL: [Image.URL],
+// [Webcam.ClearImageURL] or one of the current image URLs of a [Webcam]. Like
+// the other reads, it tries up to three times.
+func (c *Client) Download(ctx context.Context, imageURL string) ([]byte, error) {
+	return c.read(ctx, imageURL)
 }
 
 // RecentImages returns the limit most recent images, regardless of webcam.
