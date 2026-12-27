@@ -2,67 +2,123 @@ package ashcam
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
+	"time"
 )
 
 // Webcam is one webcam and its current state. The catalog is the same on both
 // instances, the images it points at are not - see [AVOBaseURL].
 type Webcam struct {
-	FirstImageDate        DateRFC1123Z      `json:"firstImageDate"`
-	LastImageDate         DateRFC1123Z      `json:"lastImageDate"`
-	CurrentImageURL       string            `json:"currentImageUrl"`
-	Name                  string            `json:"webcamName"`
-	Code                  string            `json:"webcamCode"`
-	ClearImageURL         string            `json:"clearImageUrl"`
-	Timezone              string            `json:"timezone"` // Timezone can be useful when sun informations are not set.
-	VName                 string            `json:"vName"`
-	CurrentThumbImageURL  string            `json:"currentThumbImageUrl"`
-	CurrentMediumImageURL string            `json:"currentMediumImageUrl"`
-	ExternalURL           string            `json:"externalUrl"`
-	SunInformations       SunInformations   `json:"suninfo"`
-	NewestImage           NewestImage       `json:"newestImage"`
-	VNum                  int               `json:"vnum,string"`
-	BearingDegrees        int               `json:"bearingDeg"`
-	LastImageTimestamp    int               `json:"lastImageTimestamp"`
-	FirstImageTimestamp   int               `json:"firstImageTimestamp"`
-	ImageTotal            int               `json:"imageTotal"`
-	Elevation             float64           `json:"elevationM"`
-	Longitude             float64           `json:"longitude"`
-	Latitude              float64           `json:"latitude"`
-	HasImages             YesNoUnknownState `json:"hasImages"`
-	IsFAA                 YesNoUnknownState `json:"faaInd"`
+	Code        string
+	Name        string
+	ExternalURL string
+	// Timezone can be useful when Sun is not set.
+	Timezone  string
+	Latitude  float64
+	Longitude float64
+	// Elevation is in meters, Bearing in degrees.
+	Elevation float64
+	Bearing   float64
+	// FAA tells whether the webcam belongs to the Federal Aviation Administration.
+	FAA bool
+
+	// VNum and VName are the number and name the Smithsonian Institution gives
+	// to the volcano the webcam looks at, both empty when it looks at none.
+	VNum  string
+	VName string
+
+	HasImages  bool
+	ImageTotal int
+	// FirstImage, LastImage and NewestImage are zero for a webcam without images.
+	// The API has lost the date of a few images, their time is zero as well.
+	FirstImage  time.Time
+	LastImage   time.Time
+	NewestImage Image
+
+	ClearImageURL         string
+	CurrentImageURL       string
+	CurrentMediumImageURL string
+	CurrentThumbImageURL  string
+
+	Sun Sun
 }
 
-// WebcamsMeta is the [Meta] of a [WebcamsResponse].
-type WebcamsMeta struct {
-	Meta
-	Total int `json:"webcamTotal"`
+func (w *Webcam) UnmarshalJSON(b []byte) error {
+	var wire struct {
+		Code                  string  `json:"webcamCode"`
+		Name                  string  `json:"webcamName"`
+		ExternalURL           string  `json:"externalUrl"`
+		Timezone              string  `json:"timezone"`
+		Latitude              float64 `json:"latitude"`
+		Longitude             float64 `json:"longitude"`
+		Elevation             float64 `json:"elevationM"`
+		Bearing               float64 `json:"bearingDeg"`
+		FAA                   yesNo   `json:"faaInd"`
+		VNum                  string  `json:"vnum"`
+		VName                 string  `json:"vName"`
+		HasImages             yesNo   `json:"hasImages"`
+		ImageTotal            int     `json:"imageTotal"`
+		FirstImage            int64   `json:"firstImageTimestamp"`
+		LastImage             int64   `json:"lastImageTimestamp"`
+		NewestImage           Image   `json:"newestImage"`
+		ClearImageURL         string  `json:"clearImageUrl"`
+		CurrentImageURL       string  `json:"currentImageUrl"`
+		CurrentMediumImageURL string  `json:"currentMediumImageUrl"`
+		CurrentThumbImageURL  string  `json:"currentThumbImageUrl"`
+		Sun                   Sun     `json:"suninfo"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return err
+	}
+	*w = Webcam{
+		Code:        wire.Code,
+		Name:        wire.Name,
+		ExternalURL: wire.ExternalURL,
+		Timezone:    wire.Timezone,
+		Latitude:    wire.Latitude,
+		Longitude:   wire.Longitude,
+		Elevation:   wire.Elevation,
+		Bearing:     wire.Bearing,
+		FAA:         bool(wire.FAA),
+		VNum:        wire.VNum,
+		VName:       wire.VName,
+		HasImages:   bool(wire.HasImages),
+		ImageTotal:  wire.ImageTotal,
+		// The API also sends these as dates, but as the current date for a
+		// webcam without images.
+		FirstImage:            unix(wire.FirstImage),
+		LastImage:             unix(wire.LastImage),
+		NewestImage:           wire.NewestImage,
+		ClearImageURL:         wire.ClearImageURL,
+		CurrentImageURL:       wire.CurrentImageURL,
+		CurrentMediumImageURL: wire.CurrentMediumImageURL,
+		CurrentThumbImageURL:  wire.CurrentThumbImageURL,
+		Sun:                   wire.Sun,
+	}
+	return nil
 }
 
-type WebcamResponse struct {
-	Meta   Meta   `json:"meta"`
-	Webcam Webcam `json:"webcam"`
+// Webcam returns a single webcam. An unknown code gives [ErrRejected].
+func (c *Client) Webcam(ctx context.Context, code string) (Webcam, error) {
+	res, err := get[struct {
+		Webcam Webcam `json:"webcam"`
+	}](ctx, c, "/webcamApi/webcam/"+url.PathEscape(code))
+	return res.Webcam, err
 }
 
-type WebcamsResponse struct {
-	Webcams []Webcam    `json:"webcams"`
-	Meta    WebcamsMeta `json:"meta"`
+// Webcams returns the whole webcam catalog.
+func (c *Client) Webcams(ctx context.Context) ([]Webcam, error) {
+	res, err := get[struct {
+		Webcams []Webcam `json:"webcams"`
+	}](ctx, c, "/webcamApi/webcams")
+	return res.Webcams, err
 }
 
-// GetWebcam returns a single webcam. The API reports an unknown code as a 500,
-// see [APIError].
-func (c *Client) GetWebcam(ctx context.Context, code string) (WebcamResponse, error) {
-	return get[WebcamResponse](ctx, c, "/webcamApi/webcam/"+code)
-}
-
-// GetWebcams returns the whole webcam catalog.
-func (c *Client) GetWebcams(ctx context.Context) (WebcamsResponse, error) {
-	return get[WebcamsResponse](ctx, c, "/webcamApi/webcams")
-}
-
-// GeoArea is the bounding box of a [Client.GetWebcamsGeoJSON] query. The API
+// GeoArea is the bounding box of a [Client.WebcamsGeoJSON] query. The API
 // treats an omitted bound as 0, so the zero GeoArea selects the handful of
 // webcams sitting at the origin rather than all of them.
 type GeoArea struct {
@@ -70,54 +126,24 @@ type GeoArea struct {
 	Long1, Long2 float64
 }
 
-func (a GeoArea) query() string {
+// WebcamsGeoJSON returns the webcams within area as a GeoJSON feature
+// collection, ready to hand to a map.
+//
+// To work with the webcams themselves, filter [Client.Webcams] instead: the
+// API rounds the GeoJSON coordinates to the degree, and leaves out the webcams
+// without coordinates along with some of their fields.
+func (c *Client) WebcamsGeoJSON(ctx context.Context, area GeoArea) ([]byte, error) {
 	format := func(f float64) string {
 		return strconv.FormatFloat(f, 'f', -1, 64)
 	}
-	return "lat1=" + format(a.Lat1) + "&lat2=" + format(a.Lat2) +
-		"&long1=" + format(a.Long1) + "&long2=" + format(a.Long2)
-}
-
-type GeoJSONMetadata struct {
-	Title     string `json:"title"`
-	Params    string `json:"params"`
-	Generated int    `json:"generated"`
-	Count     int    `json:"count"`
-}
-
-type GeoJSONGeometry struct {
-	Type        string    `json:"type"`
-	Coordinates []float64 `json:"coordinates"`
-}
-
-// GeoJSONFeature is a webcam as a GeoJSON feature. Properties carries the same
-// fields [Client.GetWebcams] returns, minus the ones the API leaves out of
-// GeoJSON.
-type GeoJSONFeature struct {
-	Type       string          `json:"type"`
-	Properties Webcam          `json:"properties"`
-	Geometry   GeoJSONGeometry `json:"geometry"`
-	ID         int             `json:"id"`
-}
-
-type GeoJSONResponse struct {
-	Type     string           `json:"type"`
-	Metadata GeoJSONMetadata  `json:"metadata"`
-	Features []GeoJSONFeature `json:"features"`
-}
-
-// GetWebcamsGeoJSON returns the webcams within area as a GeoJSON feature
-// collection. It leaves out the webcams without coordinates, so it returns fewer
-// of them than [Client.GetWebcams].
-func (c *Client) GetWebcamsGeoJSON(ctx context.Context, area GeoArea) (GeoJSONResponse, error) {
-	return get[GeoJSONResponse](ctx, c, "/webcamApi/geojson?"+area.query())
+	return c.read(ctx, "/webcamApi/geojson?lat1="+format(area.Lat1)+"&lat2="+format(area.Lat2)+
+		"&long1="+format(area.Long1)+"&long2="+format(area.Long2))
 }
 
 // WebcamInput is the payload [Client.CreateOrUpdateWebcam] sends. Only Code and
 // Name are required, but Latitude and Longitude are needed for the API to tell
-// daytime images from nighttime ones. VNum and VName are the values assigned by
-// the Smithsonian Institution to the volcano the webcam looks at, and are also
-// what [Client.AssignVolcano] sets.
+// daytime images from nighttime ones. VNum and VName are also what
+// [Client.AssignVolcano] sets.
 type WebcamInput struct {
 	Code        string  `json:"webcamCode"`
 	Name        string  `json:"webcamName"`
@@ -127,8 +153,16 @@ type WebcamInput struct {
 	Latitude    float64 `json:"latitude,string"`
 	Longitude   float64 `json:"longitude,string"`
 	Elevation   float64 `json:"elevationM,string"`
-	BearingDeg  int     `json:"bearingDeg,string"`
-	IsFAA       YesNo   `json:"faaInd"`
+	Bearing     float64 `json:"bearingDeg,string"`
+	FAA         bool    `json:"-"`
+}
+
+func (w WebcamInput) MarshalJSON() ([]byte, error) {
+	type plain WebcamInput
+	return json.Marshal(struct {
+		plain
+		FAA yesNo `json:"faaInd"`
+	}{plain(w), yesNo(w.FAA)})
 }
 
 // CreateOrUpdateWebcam creates the webcam if its code is unknown, updates it
@@ -138,7 +172,7 @@ type WebcamInput struct {
 // Requires [WithCredentials]. The API doesn't document a response payload, so
 // the body is returned as is.
 func (c *Client) CreateOrUpdateWebcam(ctx context.Context, webcam WebcamInput) ([]byte, error) {
-	return c.rawJSON(ctx, http.MethodPost, "/webcamApi/webcam", webcam)
+	return c.writeJSON(ctx, http.MethodPost, "/webcamApi/webcam", webcam)
 }
 
 // RefreshAllWebcams refreshes the [Webcam.HasImages] and [Webcam.NewestImage]
@@ -147,7 +181,7 @@ func (c *Client) CreateOrUpdateWebcam(ctx context.Context, webcam WebcamInput) (
 // Requires [WithCredentials]. The API doesn't document a response payload, so
 // the body is returned as is.
 func (c *Client) RefreshAllWebcams(ctx context.Context) ([]byte, error) {
-	return c.raw(ctx, http.MethodPost, "/webcamApi/refreshAll", nil)
+	return c.do(ctx, http.MethodPost, "/webcamApi/refreshAll", nil)
 }
 
 // AssignClearImage copies one of the webcam images to the clear image directory,
@@ -157,8 +191,8 @@ func (c *Client) RefreshAllWebcams(ctx context.Context) ([]byte, error) {
 // Requires [WithCredentials]. The API doesn't document a response payload, so
 // the body is returned as is.
 func (c *Client) AssignClearImage(ctx context.Context, webcamCode, imageIdentifier string) ([]byte, error) {
-	path := fmt.Sprintf("/webcamApi/assignClearImage/%s/%s", webcamCode, imageIdentifier)
-	return c.raw(ctx, http.MethodGet, path, nil)
+	path := fmt.Sprintf("/webcamApi/assignClearImage/%s/%s", url.PathEscape(webcamCode), url.PathEscape(imageIdentifier))
+	return c.do(ctx, http.MethodGet, path, nil)
 }
 
 // AssignVolcano sets [Webcam.VNum] and [Webcam.VName].
@@ -166,7 +200,7 @@ func (c *Client) AssignClearImage(ctx context.Context, webcamCode, imageIdentifi
 // Requires [WithCredentials]. The API doesn't document a response payload, so
 // the body is returned as is.
 func (c *Client) AssignVolcano(ctx context.Context, webcamCode, vNum, vName string) ([]byte, error) {
-	return c.rawJSON(ctx, http.MethodPost, "/webcamApi/assignVolcano", struct {
+	return c.writeJSON(ctx, http.MethodPost, "/webcamApi/assignVolcano", struct {
 		Code  string `json:"webcamCode"`
 		VNum  string `json:"vnum"`
 		VName string `json:"vName"`

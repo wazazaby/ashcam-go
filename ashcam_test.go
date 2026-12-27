@@ -10,41 +10,61 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
-type recorder struct {
-	req  *http.Request
-	body string
-	// status is answered instead of a 200 when set.
-	status int
+// server answers every request with the next of its responses, the last one
+// being repeated, and records what it received.
+type server struct {
+	responses []response
+	requests  []*http.Request
+	bodies    []string
 }
 
-func newTestClient(t *testing.T, body string) (*Client, *recorder) {
+type response struct {
+	status int
+	body   string
+}
+
+func newTestClient(t *testing.T, responses ...response) (*Client, *server) {
 	t.Helper()
 
-	rec := &recorder{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := &server{responses: responses}
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
-		rec.req, rec.body = r, string(data)
-		if rec.status != 0 {
-			w.WriteHeader(rec.status)
-		}
-		w.Write([]byte(body))
+		res := srv.responses[min(len(srv.requests), len(srv.responses)-1)]
+		srv.requests = append(srv.requests, r)
+		srv.bodies = append(srv.bodies, string(data))
+		w.WriteHeader(cmp.Or(res.status, http.StatusOK))
+		w.Write([]byte(res.body))
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(httpSrv.Close)
 
-	return NewClient(WithBaseURL(srv.URL), WithCredentials("user", "pass")), rec
+	return NewClient(WithBaseURL(httpSrv.URL), WithCredentials("user", "pass")), srv
+}
+
+func equalJSON(t *testing.T, want, got string) {
+	t.Helper()
+
+	var w, g any
+	if err := json.Unmarshal([]byte(want), &w); err != nil {
+		t.Fatalf("invalid wanted JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(got), &g); err != nil {
+		t.Fatalf("invalid JSON %q: %v", got, err)
+	}
+	if !reflect.DeepEqual(w, g) {
+		t.Errorf("got JSON %s, want %s", got, want)
+	}
 }
 
 func TestRequestPaths(t *testing.T) {
-	start := time.Unix(1700000000, 0)
-	end := time.Unix(1750000000, 0)
+	since := time.Unix(1700000000, 0)
+	until := time.Unix(1750000000, 0)
 
 	tests := []struct {
 		name   string
@@ -53,70 +73,77 @@ func TestRequestPaths(t *testing.T) {
 		// method defaults to GET when empty.
 		method string
 	}{{
-		name:   "images",
-		call:   func(c *Client) error { _, err := c.GetImages(t.Context(), "redoubt-2"); return err },
-		target: "/imageApi/webcam/redoubt-2",
-	}, {
-		name: "images by days old",
+		name: "images",
 		call: func(c *Client) error {
-			_, err := c.GetImages(t.Context(), "redoubt-2", DaysOld(7), Limit(10))
+			_, err := c.Images(t.Context(), "redoubt-2", ImageQuery{Until: until})
 			return err
 		},
-		target: "/imageApi/webcam/redoubt-2/7/newestFirst/10",
+		target: "/imageApi/webcam/redoubt-2/0/1750000000/newestFirst/0",
 	}, {
-		// A limit can't be combined with oldestFirst, see OldestImageFirst.
+		name: "images with a limit",
+		call: func(c *Client) error {
+			_, err := c.Images(t.Context(), "redoubt-2", ImageQuery{Since: since, Until: until, Limit: 10})
+			return err
+		},
+		target: "/imageApi/webcam/redoubt-2/1700000000/1750000000/newestFirst/10",
+	}, {
+		// The API answers 500 to oldestFirst with a limit.
 		name: "images oldest first",
 		call: func(c *Client) error {
-			_, err := c.GetImages(t.Context(), "redoubt-2", DaysOld(7), OldestImageFirst())
+			_, err := c.Images(t.Context(), "redoubt-2", ImageQuery{Since: since, Until: until, Limit: 10, OldestFirst: true})
 			return err
 		},
-		target: "/imageApi/webcam/redoubt-2/7/oldestFirst/0",
+		target: "/imageApi/webcam/redoubt-2/1700000000/1750000000/oldestFirst/0",
 	}, {
-		name: "images by time range",
-		call: func(c *Client) error {
-			_, err := c.GetImages(t.Context(), "redoubt-2", TimeRange(start, end))
-			return err
-		},
-		target: "/imageApi/webcam/redoubt-2/1700000000/1750000000/newestFirst/0",
+		name:   "images of an odd webcam code",
+		call:   func(c *Client) error { _, err := c.Images(t.Context(), "a/b c", ImageQuery{Until: until}); return err },
+		target: "/imageApi/webcam/a%2Fb%20c/0/1750000000/newestFirst/0",
 	}, {
 		name:   "recent images",
-		call:   func(c *Client) error { _, err := c.GetRecentImages(t.Context(), 5); return err },
+		call:   func(c *Client) error { _, err := c.RecentImages(t.Context(), 5); return err },
 		target: "/imageApi/recent/5",
 	}, {
 		name:   "interesting images",
-		call:   func(c *Client) error { _, err := c.GetInterestingImages(t.Context(), 0); return err },
+		call:   func(c *Client) error { _, err := c.InterestingImages(t.Context(), 0); return err },
 		target: "/imageApi/interesting",
 	}, {
 		name:   "interesting images by days old",
-		call:   func(c *Client) error { _, err := c.GetInterestingImages(t.Context(), 3); return err },
+		call:   func(c *Client) error { _, err := c.InterestingImages(t.Context(), 3); return err },
 		target: "/imageApi/interesting/3",
 	}, {
 		name:   "uninteresting images",
-		call:   func(c *Client) error { _, err := c.GetUninterestingImages(t.Context(), 3); return err },
+		call:   func(c *Client) error { _, err := c.UninterestingImages(t.Context(), 3); return err },
 		target: "/imageApi/uninteresting/3",
 	}, {
-		name: "set interesting code",
-		call: func(c *Client) error {
-			_, err := c.SetInterestingCode(t.Context(), "42", VolcanicActivity)
-			return err
-		},
+		name:   "set interest",
+		call:   func(c *Client) error { _, err := c.SetInterest(t.Context(), "42", Interesting); return err },
 		method: http.MethodPut,
 		target: "/imageApi/interestingCode/42/V",
 	}, {
+		name:   "unset interest",
+		call:   func(c *Client) error { _, err := c.SetInterest(t.Context(), "42", Uninteresting); return err },
+		method: http.MethodPut,
+		target: "/imageApi/interestingCode/42/N",
+	}, {
+		name:   "reset interest",
+		call:   func(c *Client) error { _, err := c.SetInterest(t.Context(), "42", UnknownInterest); return err },
+		method: http.MethodPut,
+		target: "/imageApi/interestingCode/42/U",
+	}, {
 		name:   "webcam",
-		call:   func(c *Client) error { _, err := c.GetWebcam(t.Context(), "akunIsland-N"); return err },
+		call:   func(c *Client) error { _, err := c.Webcam(t.Context(), "akunIsland-N"); return err },
 		target: "/webcamApi/webcam/akunIsland-N",
 	}, {
 		name:   "webcams",
-		call:   func(c *Client) error { _, err := c.GetWebcams(t.Context()); return err },
+		call:   func(c *Client) error { _, err := c.Webcams(t.Context()); return err },
 		target: "/webcamApi/webcams",
 	}, {
 		name: "webcams geojson",
 		call: func(c *Client) error {
-			_, err := c.GetWebcamsGeoJSON(t.Context(), GeoArea{Lat1: 60, Lat2: 70, Long1: -150, Long2: -160})
+			_, err := c.WebcamsGeoJSON(t.Context(), GeoArea{Lat1: 60, Lat2: 70.5, Long1: -150, Long2: -160})
 			return err
 		},
-		target: "/webcamApi/geojson?lat1=60&lat2=70&long1=-150&long2=-160",
+		target: "/webcamApi/geojson?lat1=60&lat2=70.5&long1=-150&long2=-160",
 	}, {
 		name:   "refresh all webcams",
 		call:   func(c *Client) error { _, err := c.RefreshAllWebcams(t.Context()); return err },
@@ -139,7 +166,7 @@ func TestRequestPaths(t *testing.T) {
 		target: "/adminApi/purgeImages/30",
 	}, {
 		name:   "mirrors",
-		call:   func(c *Client) error { _, err := c.GetMirrors(t.Context()); return err },
+		call:   func(c *Client) error { _, err := c.Mirrors(t.Context()); return err },
 		target: "/adminApi/mirrors",
 	}, {
 		name:   "auth check",
@@ -149,49 +176,220 @@ func TestRequestPaths(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			client, rec := newTestClient(t, "{}")
-			require.NoError(t, test.call(client))
+			client, srv := newTestClient(t, response{body: "{}"})
+			if err := test.call(client); err != nil {
+				t.Fatal(err)
+			}
 
-			require.Equal(t, cmp.Or(test.method, http.MethodGet), rec.req.Method)
-			require.Equal(t, test.target, rec.req.URL.RequestURI())
-			require.Equal(t, "user", rec.req.Header.Get("username"))
-			require.Equal(t, "pass", rec.req.Header.Get("password"))
+			req := srv.requests[0]
+			if want := cmp.Or(test.method, http.MethodGet); req.Method != want {
+				t.Errorf("got method %s, want %s", req.Method, want)
+			}
+			if got := req.URL.RequestURI(); got != test.target {
+				t.Errorf("got target %s, want %s", got, test.target)
+			}
+			if user, pass := req.Header.Get("username"), req.Header.Get("password"); user != "user" || pass != "pass" {
+				t.Errorf("got credentials %q %q", user, pass)
+			}
 		})
 	}
 }
 
-func TestRequestParameterErrors(t *testing.T) {
-	client, _ := newTestClient(t, "{}")
+func TestNoCredentialsByDefault(t *testing.T) {
+	var header http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header = r.Header
+		w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
 
-	_, err := client.GetImages(t.Context(), "redoubt-2", DaysOld(7), TimeRange(time.Now(), time.Now()))
-	require.ErrorIs(t, err, ErrDaysOldAndTimeRangeCantBeUsedTogether)
-
-	_, err = client.GetUninterestingImages(t.Context(), 0)
-	require.ErrorIs(t, err, ErrDaysOldRequired)
-}
-
-func TestErrorStatuses(t *testing.T) {
-	for status, target := range map[int]error{
-		http.StatusForbidden:    ErrNotAuthorized,
-		http.StatusUnauthorized: ErrNotAuthorized,
-		http.StatusNotFound:     ErrNotFound,
-	} {
-		client, rec := newTestClient(t, "nope")
-		rec.status = status
-
-		_, err := client.GetWebcams(t.Context())
-
-		apiErr, ok := errors.AsType[*APIError](err)
-		require.True(t, ok)
-		require.Equal(t, status, apiErr.StatusCode)
-		require.Equal(t, "nope", apiErr.Body)
-		require.ErrorIs(t, err, target)
+	if _, err := NewClient(WithBaseURL(srv.URL)).Webcams(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := header["Username"]; ok {
+		t.Error("credentials header sent without credentials")
+	}
+	if _, ok := header["Password"]; ok {
+		t.Error("credentials header sent without credentials")
 	}
 }
 
-// Neither the error path - it only keeps the first KB - nor the JSON decoder -
-// it stops at the closing brace - reads the body to EOF, so both have to drain
-// it for the connection to be reused.
+func TestImagesDefaultsUntilToNow(t *testing.T) {
+	client, srv := newTestClient(t, response{body: "{}"})
+	before := time.Now().Unix()
+	if _, err := client.Images(t.Context(), "redoubt-2", ImageQuery{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var since, until int64
+	if _, err := fmt.Sscanf(srv.requests[0].URL.Path, "/imageApi/webcam/redoubt-2/%d/%d/newestFirst/0", &since, &until); err != nil {
+		t.Fatalf("unexpected path %s: %v", srv.requests[0].URL.Path, err)
+	}
+	if since != 0 || until < before || until > time.Now().Unix() {
+		t.Errorf("got range %d to %d", since, until)
+	}
+}
+
+func TestImagesOldestFirstLimit(t *testing.T) {
+	const payload = `{"images":[{"imageId":1},{"imageId":2},{"imageId":3}]}`
+
+	for limit, want := range map[int]int{0: 3, 2: 2, 3: 3, 5: 3} {
+		client, _ := newTestClient(t, response{body: payload})
+		images, err := client.Images(t.Context(), "redoubt-2", ImageQuery{Limit: limit, OldestFirst: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(images) != want || images[0].ID != 1 {
+			t.Errorf("limit %d: got %d images starting at %d, want %d starting at 1", limit, len(images), images[0].ID, want)
+		}
+	}
+}
+
+func TestErrorStatuses(t *testing.T) {
+	tests := []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{http.StatusForbidden, "nope", ErrNotAuthorized},
+		{http.StatusUnauthorized, "nope", ErrNotAuthorized},
+		{http.StatusNotFound, "nope", ErrNotFound},
+		{http.StatusInternalServerError, "", ErrRejected},
+		{http.StatusInternalServerError, " \n", ErrRejected},
+		{http.StatusInternalServerError, "nope", nil},
+		{http.StatusBadRequest, "", nil},
+	}
+
+	for _, test := range tests {
+		client, srv := newTestClient(t, response{status: test.status, body: test.body})
+
+		_, err := client.Webcams(t.Context())
+
+		apiErr, ok := errors.AsType[*APIError](err)
+		if !ok {
+			t.Fatalf("status %d: got error %v, want an *APIError", test.status, err)
+		}
+		if apiErr.StatusCode != test.status || apiErr.Body != strings.TrimSpace(test.body) || apiErr.Method != http.MethodGet {
+			t.Errorf("status %d: got %+v", test.status, apiErr)
+		}
+		if !strings.HasSuffix(apiErr.URL, "/webcamApi/webcams") || !strings.Contains(err.Error(), apiErr.URL) {
+			t.Errorf("status %d: got URL %q in %q", test.status, apiErr.URL, err)
+		}
+		for _, target := range []error{ErrNotAuthorized, ErrNotFound, ErrRejected} {
+			if got := errors.Is(err, target); got != (target == test.want) {
+				t.Errorf("status %d body %q: errors.Is(%v) = %t", test.status, test.body, target, got)
+			}
+		}
+		if len(srv.requests) != 1 {
+			t.Errorf("status %d: %d requests, a final answer must not be retried", test.status, len(srv.requests))
+		}
+	}
+}
+
+func TestReadsRetry(t *testing.T) {
+	outage := response{status: 522, body: "error code: 522"}
+
+	t.Run("until it works", func(t *testing.T) {
+		client, srv := newTestClient(t, outage, response{status: http.StatusBadGateway}, response{body: `{"webcams":[{"webcamCode":"a"}]}`})
+		webcams, err := client.Webcams(t.Context())
+		if err != nil || len(webcams) != 1 || len(srv.requests) != 3 {
+			t.Errorf("got %d webcams, error %v after %d requests", len(webcams), err, len(srv.requests))
+		}
+	})
+
+	t.Run("three times at most", func(t *testing.T) {
+		client, srv := newTestClient(t, outage)
+		_, err := client.WebcamsGeoJSON(t.Context(), GeoArea{})
+		apiErr, ok := errors.AsType[*APIError](err)
+		if !ok || apiErr.StatusCode != 522 || len(srv.requests) != 3 {
+			t.Errorf("got error %v after %d requests", err, len(srv.requests))
+		}
+	})
+
+	t.Run("on a transport error", func(t *testing.T) {
+		var attempts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				conn.Close()
+				return
+			}
+			w.Write([]byte(`{"images":[{"imageId":7}]}`))
+		}))
+		defer srv.Close()
+
+		images, err := NewClient(WithBaseURL(srv.URL)).RecentImages(t.Context(), 1)
+		if err != nil || len(images) != 1 || attempts.Load() != 2 {
+			t.Errorf("got %d images, error %v after %d requests", len(images), err, attempts.Load())
+		}
+	})
+
+	t.Run("not once the context is done", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var attempts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			cancel()
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer srv.Close()
+
+		if _, err := NewClient(WithBaseURL(srv.URL)).Webcams(ctx); err == nil || attempts.Load() != 1 {
+			t.Errorf("got error %v after %d requests", err, attempts.Load())
+		}
+	})
+
+	t.Run("not the writes", func(t *testing.T) {
+		calls := map[string]func(*Client) error{
+			"upload": func(c *Client) error {
+				_, err := c.UploadImage(t.Context(), ImageUpload{Image: strings.NewReader("x")})
+				return err
+			},
+			"housekeep": func(c *Client) error { _, err := c.Housekeep(t.Context()); return err },
+			"purge":     func(c *Client) error { _, err := c.PurgeImages(t.Context(), 1); return err },
+			"clear":     func(c *Client) error { _, err := c.AssignClearImage(t.Context(), "a", "1"); return err },
+			"interest":  func(c *Client) error { _, err := c.SetInterest(t.Context(), "1", Interesting); return err },
+			"webcam":    func(c *Client) error { _, err := c.CreateOrUpdateWebcam(t.Context(), WebcamInput{}); return err },
+		}
+		for name, call := range calls {
+			client, srv := newTestClient(t, outage)
+			if err := call(client); err == nil || len(srv.requests) != 1 {
+				t.Errorf("%s: got error %v after %d requests", name, err, len(srv.requests))
+			}
+		}
+	})
+}
+
+func TestHTTPClientOption(t *testing.T) {
+	var used bool
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		used = true
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+
+	client, _ := newTestClient(t, response{body: "{}"})
+	client = NewClient(WithBaseURL(client.baseURL), WithHTTPClient(httpClient))
+	if _, err := client.Webcams(t.Context()); err != nil || !used {
+		t.Errorf("custom HTTP client used: %t, error %v", used, err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDefaults(t *testing.T) {
+	client := NewClient()
+	if client.baseURL != DefaultBaseURL || client.httpClient != defaultHTTPClient {
+		t.Errorf("got base URL %q and HTTP client %p", client.baseURL, client.httpClient)
+	}
+	if got := defaultHTTPClient.Transport.(*http.Transport).ResponseHeaderTimeout; got != 15*time.Second {
+		t.Errorf("got a response header timeout of %s", got)
+	}
+}
+
+// The error path only keeps the first KB of the body, so it has to drain the
+// rest for the connection to be reused.
 func TestResponsesReuseConnection(t *testing.T) {
 	tests := map[string]struct {
 		handler http.HandlerFunc
@@ -203,9 +401,7 @@ func TestResponsesReuseConnection(t *testing.T) {
 			},
 			wantErr: true,
 		},
-		// Large enough that what the decoder leaves unread after the closing
-		// brace can't be drained by net/http itself. The real webcams payload
-		// is ~575 KB.
+		// The real webcams payload is ~575 KB.
 		"large json body": {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				var body strings.Builder
@@ -237,118 +433,231 @@ func TestResponsesReuseConnection(t *testing.T) {
 
 			client := NewClient(WithBaseURL(srv.URL))
 			for range 5 {
-				_, err := client.GetWebcams(t.Context())
+				_, err := client.Webcams(t.Context())
 				if !test.wantErr {
-					require.NoError(t, err)
+					if err != nil {
+						t.Fatal(err)
+					}
 					continue
 				}
 
 				apiErr, ok := errors.AsType[*APIError](err)
-				require.True(t, ok)
-				require.Len(t, apiErr.Body, 1024)
+				if !ok || len(apiErr.Body) != 1024 {
+					t.Fatalf("got error %v, want an *APIError with a 1024 bytes body", err)
+				}
 			}
 
-			require.Equal(t, int64(1), connections.Load())
+			if got := connections.Load(); got != 1 {
+				t.Errorf("got %d connections, want 1", got)
+			}
 		})
 	}
 }
 
+func TestInvalidJSON(t *testing.T) {
+	client, srv := newTestClient(t, response{body: "<html>maintenance</html>"})
+	_, err := client.Webcams(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "unable to decode /webcamApi/webcams response") {
+		t.Errorf("got error %v", err)
+	}
+	if len(srv.requests) != 1 {
+		t.Errorf("got %d requests, want 1", len(srv.requests))
+	}
+}
+
 func TestUploadImage(t *testing.T) {
-	client, rec := newTestClient(t, `{"status":"ok"}`)
+	client, srv := newTestClient(t, response{body: `{"status":"ok"}`})
 
 	res, err := client.UploadImage(t.Context(), ImageUpload{
-		Image:           strings.NewReader("jpeg-data"),
-		WebcamCode:      "redoubt-2",
-		Timestamp:       time.Unix(1700000000, 0),
-		InterestingCode: VolcanicActivity,
-		NotNewest:       true,
+		Image:      strings.NewReader("jpeg-data"),
+		WebcamCode: "redoubt-2",
+		Time:       time.Unix(1700000000, 0),
+		Interest:   Interesting,
+		NotNewest:  true,
 	})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"status":"ok"}`, string(res))
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalJSON(t, `{"status":"ok"}`, string(res))
 
-	require.Equal(t, http.MethodPost, rec.req.Method)
-	require.Equal(t, "/imageApi/uploadImage", rec.req.URL.Path)
-	require.Contains(t, rec.req.Header.Get("Content-Type"), "multipart/form-data")
-
+	req := srv.requests[0]
+	if req.Method != http.MethodPost || req.URL.Path != "/imageApi/uploadImage" {
+		t.Errorf("got %s %s", req.Method, req.URL.Path)
+	}
+	if contentType := req.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "multipart/form-data; boundary=") {
+		t.Errorf("got content type %q", contentType)
+	}
 	for _, want := range []string{
-		`name="webcamCode"`, "redoubt-2",
-		`name="imageTimestamp"`, "1700000000",
-		`name="interestingCode"`, "V",
-		`name="notNewest"`, "Y",
-		`name="file"; filename="image.jpg"`, "jpeg-data",
+		"name=\"webcamCode\"\r\n\r\nredoubt-2\r\n",
+		"name=\"imageTimestamp\"\r\n\r\n1700000000\r\n",
+		"name=\"interestingCode\"\r\n\r\nV\r\n",
+		"name=\"notNewest\"\r\n\r\nY\r\n",
+		"name=\"file\"; filename=\"image.jpg\"",
+		"\r\n\r\njpeg-data\r\n",
 	} {
-		require.Contains(t, rec.body, want)
+		if !strings.Contains(srv.bodies[0], want) {
+			t.Errorf("upload body misses %q:\n%s", want, srv.bodies[0])
+		}
+	}
+
+	client.UploadImage(t.Context(), ImageUpload{Image: strings.NewReader("x"), FileName: "crater.png"})
+	for _, want := range []string{
+		`filename="crater.png"`,
+		"name=\"interestingCode\"\r\n\r\nU\r\n",
+		"name=\"notNewest\"\r\n\r\nN\r\n",
+	} {
+		if !strings.Contains(srv.bodies[1], want) {
+			t.Errorf("upload body misses %q:\n%s", want, srv.bodies[1])
+		}
 	}
 }
 
 func TestCreateOrUpdateWebcam(t *testing.T) {
-	client, rec := newTestClient(t, "{}")
+	client, srv := newTestClient(t, response{body: "{}"})
 
 	_, err := client.CreateOrUpdateWebcam(t.Context(), WebcamInput{
-		Code:       "TEST",
-		Name:       "Test webcam label",
-		Latitude:   90,
-		Longitude:  160,
-		Elevation:  900,
-		BearingDeg: 45,
-		IsFAA:      false,
+		Code:      "TEST",
+		Name:      "Test webcam label",
+		Latitude:  90,
+		Longitude: 160,
+		Elevation: 900.5,
+		Bearing:   45,
 	})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.CreateOrUpdateWebcam(t.Context(), WebcamInput{Code: "FAA", FAA: true, VNum: "311320", VName: "Akutan", ExternalURL: "https://example.org"})
 
-	require.Equal(t, "application/json", rec.req.Header.Get("Content-Type"))
-	require.JSONEq(t, `{
+	req := srv.requests[0]
+	if req.Method != http.MethodPost || req.URL.Path != "/webcamApi/webcam" || req.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("got %s %s as %s", req.Method, req.URL.Path, req.Header.Get("Content-Type"))
+	}
+	equalJSON(t, `{
 		"webcamCode":"TEST","webcamName":"Test webcam label","latitude":"90","longitude":"160",
-		"elevationM":"900","bearingDeg":"45","externalUrl":"","vnum":"","vName":"","faaInd":"N"
-	}`, rec.body)
+		"elevationM":"900.5","bearingDeg":"45","externalUrl":"","vnum":"","vName":"","faaInd":"N"
+	}`, srv.bodies[0])
+	equalJSON(t, `{
+		"webcamCode":"FAA","webcamName":"","latitude":"0","longitude":"0","elevationM":"0","bearingDeg":"0",
+		"externalUrl":"https://example.org","vnum":"311320","vName":"Akutan","faaInd":"Y"
+	}`, srv.bodies[1])
 }
 
 func TestAssignVolcano(t *testing.T) {
-	client, rec := newTestClient(t, "{}")
+	client, srv := newTestClient(t, response{body: "{}"})
 
-	_, err := client.AssignVolcano(t.Context(), "TEST", "311320", "Akutan")
-	require.NoError(t, err)
+	if _, err := client.AssignVolcano(t.Context(), "TEST", "311320", "Akutan"); err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, "/webcamApi/assignVolcano", rec.req.URL.Path)
-	require.JSONEq(t, `{"webcamCode":"TEST","vnum":"311320","vName":"Akutan"}`, rec.body)
+	req := srv.requests[0]
+	if req.Method != http.MethodPost || req.URL.Path != "/webcamApi/assignVolcano" {
+		t.Errorf("got %s %s", req.Method, req.URL.Path)
+	}
+	equalJSON(t, `{"webcamCode":"TEST","vnum":"311320","vName":"Akutan"}`, srv.bodies[0])
 }
 
-func TestDecodeGeoJSON(t *testing.T) {
-	const payload = `{
-		"type":"FeatureCollection",
-		"metadata":{"generated":1787055156,"title":"USGS Webcams For Defined Region","count":1,"params":"lat1=60"},
-		"features":[{
-			"type":"Feature",
-			"properties":{
-				"webcamName":"Iliamna","webcamCode":"iliamna_nnl","elevationM":40,"bearingDeg":264,
-				"externalUrl":null,"hasImages":"N","imageTotal":0,"newestImage":[],
-				"firstImageDate":"Tue, 18 Aug 2026 12:12:36 +0000","firstImageTimestamp":0,
-				"lastImageDate":"Tue, 18 Aug 2026 12:12:36 +0000","lastImageTimestamp":0,
-				"clearImageUrl":"https://example.org/clear.jpg","vnum":"313020","vName":"Iliamna"
-			},
-			"geometry":{"type":"Point","coordinates":[-151,60]},
-			"id":1053
-		}]
-	}`
+func TestWebcamsGeoJSON(t *testing.T) {
+	const payload = `{"type":"FeatureCollection","features":[]}`
+	client, _ := newTestClient(t, response{body: payload})
 
-	var res GeoJSONResponse
-	require.NoError(t, json.Unmarshal([]byte(payload), &res))
+	got, err := client.WebcamsGeoJSON(t.Context(), GeoArea{})
+	if err != nil || string(got) != payload {
+		t.Errorf("got %s, error %v", got, err)
+	}
+}
 
-	require.Equal(t, "FeatureCollection", res.Type)
-	require.Equal(t, 1, res.Metadata.Count)
-	require.Len(t, res.Features, 1)
+func TestDecodeWebcams(t *testing.T) {
+	// The second webcam is what the API sends for one without volcano, images
+	// or coordinates: nulls, an empty array, and today as its image dates.
+	const payload = `{"webcams":[{
+		"webcamCode":"akunIsland-N","webcamName":"Akun Island - N","latitude":54.146948,"longitude":-165.60517,
+		"elevationM":20.1168,"bearingDeg":350,"externalUrl":"http://example.org/akun","faaInd":"Y",
+		"vnum":"311320","vName":"Akutan","hasImages":"Y","imageTotal":7,
+		"firstImageDate":"Tue, 12 Mar 2024 22:21:54 +0000","firstImageTimestamp":1710282114,
+		"lastImageDate":"Mon, 31 Mar 2025 05:51:26 +0000","lastImageTimestamp":1743400286,
+		"clearImageUrl":"https://example.org/clear.jpg","currentImageUrl":"https://example.org/current.jpg",
+		"currentMediumImageUrl":"https://example.org/medium.jpg","currentThumbImageUrl":"https://example.org/thumb.jpg",
+		"newestImage":{"newestForWebcam":"Y","imageId":36974963,"md5":"202aa82b","imageTimestamp":1743400286,
+			"imageDate":"Mon, 31 Mar 2025 05:51:26 +0000","isNighttimeInd":"N","imageUrl":"https://example.org/i.jpg",
+			"interestingCode":"N"},
+		"timezone":"America/Anchorage",
+		"suninfo":{"timezone":"UTC","civil_twilight_sunrise":"Sun, 27 Dec 2026 18:38:20 +0000",
+			"civil_twilight_sunset":"Mon, 28 Dec 2026 03:29:01 +0000","time_in":"Sun, 27 Dec 2026 21:46:24 +0000",
+			"civil_twilight_sunrise_unixtime":1798396700,"civil_twilight_sunset_unixtime":1798428541,
+			"time_in_unixtime":1798407984}
+	},{
+		"webcamCode":"empty","webcamName":"Empty","latitude":0,"longitude":0,"elevationM":0,"bearingDeg":0,
+		"externalUrl":null,"faaInd":"N","vnum":null,"vName":null,"hasImages":"N","imageTotal":0,
+		"firstImageDate":"Sun, 27 Dec 2026 21:46:24 +0000","firstImageTimestamp":0,
+		"lastImageDate":"Sun, 27 Dec 2026 21:46:24 +0000","lastImageTimestamp":0,
+		"clearImageUrl":"","currentImageUrl":null,"currentMediumImageUrl":null,"currentThumbImageUrl":null,
+		"newestImage":[],"timezone":"UTC","suninfo":null
+	}],"meta":{"webcamTotal":2,"apiUrl":"https://example.org/api","querySec":1}}`
 
-	feature := res.Features[0]
-	require.Equal(t, 1053, feature.ID)
-	require.Equal(t, []float64{-151, 60}, feature.Geometry.Coordinates)
-	require.Equal(t, "iliamna_nnl", feature.Properties.Code)
-	require.Equal(t, 313020, feature.Properties.VNum)
-	require.Equal(t, StateNo, feature.Properties.HasImages)
-	require.Zero(t, feature.Properties.NewestImage.ID)
+	client, _ := newTestClient(t, response{body: payload})
+	webcams, err := client.Webcams(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []Webcam{{
+		Code:        "akunIsland-N",
+		Name:        "Akun Island - N",
+		ExternalURL: "http://example.org/akun",
+		Timezone:    "America/Anchorage",
+		Latitude:    54.146948,
+		Longitude:   -165.60517,
+		Elevation:   20.1168,
+		Bearing:     350,
+		FAA:         true,
+		VNum:        "311320",
+		VName:       "Akutan",
+		HasImages:   true,
+		ImageTotal:  7,
+		FirstImage:  time.Date(2024, 3, 12, 22, 21, 54, 0, time.UTC),
+		LastImage:   time.Date(2025, 3, 31, 5, 51, 26, 0, time.UTC),
+		NewestImage: Image{
+			ID:        36974963,
+			MD5:       "202aa82b",
+			URL:       "https://example.org/i.jpg",
+			Time:      time.Date(2025, 3, 31, 5, 51, 26, 0, time.UTC),
+			Newest:    true,
+			TimeOfDay: Day,
+			Interest:  Uninteresting,
+		},
+		ClearImageURL:         "https://example.org/clear.jpg",
+		CurrentImageURL:       "https://example.org/current.jpg",
+		CurrentMediumImageURL: "https://example.org/medium.jpg",
+		CurrentThumbImageURL:  "https://example.org/thumb.jpg",
+		Sun: Sun{
+			Timezone: "UTC",
+			Time:     time.Date(2026, 12, 27, 21, 46, 24, 0, time.UTC),
+			Sunrise:  time.Date(2026, 12, 27, 18, 38, 20, 0, time.UTC),
+			Sunset:   time.Date(2026, 12, 28, 3, 29, 1, 0, time.UTC),
+		},
+	}, {
+		Code:     "empty",
+		Name:     "Empty",
+		Timezone: "UTC",
+	}}
+	if !reflect.DeepEqual(webcams, want) {
+		t.Errorf("got  %+v\nwant %+v", webcams, want)
+	}
+	if loc := webcams[0].FirstImage.Location(); loc != time.UTC {
+		t.Errorf("got dates in %s, want UTC", loc)
+	}
+}
+
+func TestDecodeWebcam(t *testing.T) {
+	client, _ := newTestClient(t, response{body: `{"webcam":{"webcamCode":"akunIsland-N","bearingDeg":12.5},"meta":{}}`})
+	webcam, err := client.Webcam(t.Context(), "akunIsland-N")
+	if err != nil || webcam.Code != "akunIsland-N" || webcam.Bearing != 12.5 {
+		t.Errorf("got %+v, error %v", webcam, err)
+	}
 }
 
 func TestDecodeImages(t *testing.T) {
-	// The API omits or nulls out the sun informations and the meta timestamps
-	// when it has none to report.
+	// The API omits or nulls out what it has nothing to report for.
 	const payload = `{
 		"images":[{
 			"imageId":48002367,"md5":"74ab8e96","webcamCode":"kilauea-kw-cam","newestForWebcam":"Y",
@@ -358,31 +667,77 @@ func TestDecodeImages(t *testing.T) {
 				"civil_twilight_sunrise":"Tue, 18 Aug 2026 15:40:08 +0000","civil_twilight_sunrise_unixtime":1787067608,
 				"civil_twilight_sunset":"Wed, 19 Aug 2026 05:09:41 +0000","civil_twilight_sunset_unixtime":1787116181}
 		},{
-			"imageId":48002365,"isNighttimeInd":"?","interestingCode":"U","suninfo":null
-		}],
-		"meta":{"imageTotal":2,"firstImageTimestamp":null,"lastImageTimestamp":null,
+			"imageId":48002365,"newestForWebcam":"N","isNighttimeInd":"?","interestingCode":"U","suninfo":null
+		},{
+			"imageId":48002364,"imageTimestamp":null,"isNighttimeInd":"N","interestingCode":"N"
+		},null],
+		"meta":{"imageTotal":4,"firstImageTimestamp":null,"lastImageTimestamp":null,
 			"apiUrl":"https://example.org/api","querySec":11}
 	}`
 
-	client, _ := newTestClient(t, payload)
+	want := []Image{{
+		ID:         48002367,
+		MD5:        "74ab8e96",
+		WebcamCode: "kilauea-kw-cam",
+		URL:        "https://example.org/i.jpg",
+		Time:       time.Date(2026, 8, 18, 12, 12, 1, 0, time.UTC),
+		Newest:     true,
+		TimeOfDay:  Night,
+		Interest:   Interesting,
+		Sun: Sun{
+			Timezone: "UTC",
+			Time:     time.Date(2026, 8, 18, 12, 12, 1, 0, time.UTC),
+			Sunrise:  time.Date(2026, 8, 18, 15, 40, 8, 0, time.UTC),
+			Sunset:   time.Date(2026, 8, 19, 5, 9, 41, 0, time.UTC),
+		},
+	}, {
+		ID: 48002365,
+	}, {
+		ID:        48002364,
+		TimeOfDay: Day,
+		Interest:  Uninteresting,
+	}, {}}
 
-	res, err := client.GetRecentImages(t.Context(), 2)
-	require.NoError(t, err)
-	require.Len(t, res.Images, 2)
-	require.Equal(t, 2, res.Meta.ImageTotal)
-	require.Zero(t, res.Meta.FirstImageTimestamp)
+	calls := map[string]func(*Client) ([]Image, error){
+		"images":        func(c *Client) ([]Image, error) { return c.Images(t.Context(), "kilauea-kw-cam", ImageQuery{}) },
+		"recent":        func(c *Client) ([]Image, error) { return c.RecentImages(t.Context(), 4) },
+		"interesting":   func(c *Client) ([]Image, error) { return c.InterestingImages(t.Context(), 1) },
+		"uninteresting": func(c *Client) ([]Image, error) { return c.UninterestingImages(t.Context(), 1) },
+	}
+	for name, call := range calls {
+		client, _ := newTestClient(t, response{body: payload})
+		images, err := call(client)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !reflect.DeepEqual(images, want) {
+			t.Errorf("%s: got  %+v\nwant %+v", name, images, want)
+		}
+	}
+}
 
-	first := res.Images[0]
-	require.Equal(t, VolcanicActivity, first.InterestingCode)
-	require.True(t, first.InterestingCode.IsInteresting())
-	require.Equal(t, StateYes, first.IsNightTime)
-	require.Equal(t, int64(1787055121), first.Date.Unix())
-	require.Equal(t, "UTC", first.SunInformations.Timezone)
+func TestDecodeErrors(t *testing.T) {
+	for _, payload := range []string{
+		`{"webcams":[{"webcamCode":12}]}`,
+		`{"webcams":[{"newestImage":{"imageId":"x"}}]}`,
+		`{"webcams":[{"suninfo":{"timezone":3}}]}`,
+	} {
+		client, _ := newTestClient(t, response{body: payload})
+		if _, err := client.Webcams(t.Context()); err == nil {
+			t.Errorf("no error decoding %s", payload)
+		}
+	}
+}
 
-	second := res.Images[1]
-	require.Equal(t, UnknownVolcanicActivity, second.InterestingCode)
-	require.Equal(t, StateUnknown, second.IsNightTime)
-	require.Zero(t, second.SunInformations.Timezone)
+func TestStrings(t *testing.T) {
+	for value, want := range map[fmt.Stringer]string{
+		Day: "day", Night: "night", UnknownTimeOfDay: "unknown",
+		Interesting: "interesting", Uninteresting: "uninteresting", UnknownInterest: "unknown",
+	} {
+		if got := value.String(); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
 }
 
 func TestLive(t *testing.T) {
@@ -392,37 +747,69 @@ func TestLive(t *testing.T) {
 
 	client := NewClient()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 
-	webcam, err := client.GetWebcam(ctx, "akunIsland-N")
-	require.NoError(t, err)
-	require.Equal(t, "akunIsland-N", webcam.Webcam.Code)
+	webcam, err := client.Webcam(ctx, "akunIsland-N")
+	if err != nil || webcam.Code != "akunIsland-N" || webcam.VNum != "311320" || webcam.Latitude == 0 {
+		t.Fatalf("got webcam %+v, error %v", webcam, err)
+	}
 
-	webcams, err := client.GetWebcams(ctx)
-	require.NoError(t, err)
-	require.Len(t, webcams.Webcams, webcams.Meta.Total)
+	if _, err := client.Webcam(ctx, "not-a-webcam"); !errors.Is(err, ErrRejected) {
+		t.Errorf("got error %v for an unknown webcam, want ErrRejected", err)
+	}
 
-	images, err := client.GetImages(ctx, "akunIsland-N", DaysOld(7), Limit(2))
-	require.NoError(t, err)
-	require.LessOrEqual(t, len(images.Images), 2)
+	webcams, err := client.Webcams(ctx)
+	if err != nil || len(webcams) < 400 {
+		t.Fatalf("got %d webcams, error %v", len(webcams), err)
+	}
+	for _, w := range webcams {
+		if w.HasImages != (w.NewestImage.ID != 0) || w.HasImages != (w.ImageTotal > 0) {
+			t.Errorf("webcam %s: has images %t, newest %d, total %d", w.Code, w.HasImages, w.NewestImage.ID, w.ImageTotal)
+		}
+		if !w.HasImages && !w.LastImage.IsZero() {
+			t.Errorf("webcam %s: has no image but a last image date of %s", w.Code, w.LastImage)
+		}
+	}
 
-	recent, err := client.GetRecentImages(ctx, 2)
-	require.NoError(t, err)
-	require.Len(t, recent.Images, 2)
+	images, err := client.Images(ctx, "kilauea-kw-cam", ImageQuery{Since: time.Now().Add(-6 * time.Hour), Limit: 3})
+	if err != nil || len(images) != 3 || !images[0].Time.After(images[2].Time) {
+		t.Fatalf("got images %+v, error %v", images, err)
+	}
 
-	geojson, err := client.GetWebcamsGeoJSON(ctx, GeoArea{Lat1: 60, Lat2: 70, Long1: -150, Long2: -160})
-	require.NoError(t, err)
-	require.Len(t, geojson.Features, geojson.Metadata.Count)
+	oldest, err := client.Images(ctx, "kilauea-kw-cam", ImageQuery{Since: time.Now().Add(-6 * time.Hour), Limit: 3, OldestFirst: true})
+	if err != nil || len(oldest) != 3 || !oldest[0].Time.Before(oldest[2].Time) || !oldest[2].Time.Before(images[2].Time) {
+		t.Fatalf("got oldest images %+v, error %v", oldest, err)
+	}
 
-	_, err = client.GetUninterestingImages(ctx, 1)
-	require.NoError(t, err)
+	if _, err := client.Images(ctx, "not-a-webcam", ImageQuery{Limit: 1}); !errors.Is(err, ErrRejected) {
+		t.Errorf("got error %v for the images of an unknown webcam, want ErrRejected", err)
+	}
+
+	recent, err := client.RecentImages(ctx, 2)
+	if err != nil || len(recent) != 2 || recent[0].URL == "" || recent[0].WebcamCode == "" {
+		t.Fatalf("got recent images %+v, error %v", recent, err)
+	}
+
+	geojson, err := client.WebcamsGeoJSON(ctx, GeoArea{Lat1: 60, Lat2: 70, Long1: -150, Long2: -160})
+	if err != nil || !json.Valid(geojson) || !strings.Contains(string(geojson), `"FeatureCollection"`) {
+		t.Fatalf("got GeoJSON %.100s, error %v", geojson, err)
+	}
+
+	if _, err := client.InterestingImages(ctx, 30); err != nil {
+		t.Error(err)
+	}
+	if _, err := client.UninterestingImages(ctx, 1); err != nil {
+		t.Error(err)
+	}
 
 	// Every write endpoint needs credentials we don't have here.
-	require.ErrorIs(t, client.AuthCheck(ctx), ErrNotAuthorized)
+	if err := client.AuthCheck(ctx); !errors.Is(err, ErrNotAuthorized) {
+		t.Errorf("got error %v, want ErrNotAuthorized", err)
+	}
 
-	// The AVO instance serves the same catalog from its own database.
-	avo, err := NewClient(WithBaseURL(AVOBaseURL)).GetWebcams(ctx)
-	require.NoError(t, err)
-	require.Equal(t, webcams.Meta.Total, avo.Meta.Total)
+	// The AVO instance serves the catalog from its own database.
+	if avo, err := NewClient(WithBaseURL(AVOBaseURL)).Webcams(ctx); err != nil || len(avo) < 400 {
+		t.Errorf("got %d webcams from AVO, error %v", len(avo), err)
+	}
 }

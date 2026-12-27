@@ -5,6 +5,9 @@
 // endpoint needs [WithCredentials]. The API runs on two instances that don't
 // hold the same images, see [DefaultBaseURL] and [AVOBaseURL].
 //
+// The API is not reliable: about one request in ten hangs for 20 seconds and
+// then fails. Read methods try up to three times, write methods never do.
+//
 // See https://avo-volcview.wr.usgs.gov/ashcam-api/ for the API documentation.
 package ashcam
 
@@ -16,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 )
 
 const (
@@ -35,12 +39,15 @@ const (
 var (
 	ErrNotAuthorized = errors.New("not authorized, missing or invalid credentials")
 	ErrNotFound      = errors.New("resource not found")
+	// ErrRejected is how the API answers what it can't make sense of: an
+	// unknown webcam code or image identifier, a negative limit. It sends an
+	// empty 500 for all of them, never a 404.
+	ErrRejected = errors.New("request rejected, unknown webcam code, image identifier or invalid parameter")
 )
 
 // APIError is returned by every client method when the API responds with a non
-// 2xx status code. It unwraps to [ErrNotAuthorized] on 401 and 403, and to
-// [ErrNotFound] on 404 - note the API reports an unknown webcam code or image
-// identifier as a 500, not a 404.
+// 2xx status code. It unwraps to [ErrNotAuthorized] on 401 and 403, to
+// [ErrNotFound] on 404 and to [ErrRejected] on a 500 without a body.
 type APIError struct {
 	Method string
 	URL    string
@@ -54,35 +61,39 @@ func (e *APIError) Error() string {
 }
 
 func (e *APIError) Unwrap() error {
-	switch e.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	switch {
+	case e.StatusCode == http.StatusUnauthorized, e.StatusCode == http.StatusForbidden:
 		return ErrNotAuthorized
-	case http.StatusNotFound:
+	case e.StatusCode == http.StatusNotFound:
 		return ErrNotFound
+	case e.StatusCode == http.StatusInternalServerError && e.Body == "":
+		return ErrRejected
 	}
 	return nil
 }
 
-// HTTPClient is what a [Client] sends its requests with, satisfied by
-// [net/http.Client].
-type HTTPClient interface {
-	Do(*http.Request) (*http.Response, error)
-}
+// A request the API is going to fail hangs for 20 seconds first, so waiting
+// longer than this for the response headers is waiting for an error.
+var defaultHTTPClient = &http.Client{Transport: func() http.RoundTripper {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 15 * time.Second
+	return transport
+}()}
 
-// ClientOption configures a [Client], see [NewClient].
-type ClientOption func(*Client)
+// Option configures a [Client], see [NewClient].
+type Option func(*Client)
 
-// WithHTTPClient replaces [net/http.DefaultClient], which is what a [Client]
-// sends its requests with otherwise.
-func WithHTTPClient(h HTTPClient) ClientOption {
+// WithHTTPClient replaces the default HTTP client, which gives up on a request
+// when the response headers take more than 15 seconds to arrive.
+func WithHTTPClient(h *http.Client) Option {
 	return func(c *Client) {
 		c.httpClient = h
 	}
 }
 
 // WithBaseURL picks the API instance to talk to: [DefaultBaseURL],
-// [AVOBaseURL], or a local mirror - see [Client.GetMirrors].
-func WithBaseURL(baseURL string) ClientOption {
+// [AVOBaseURL], or a local mirror - see [Client.Mirrors].
+func WithBaseURL(baseURL string) Option {
 	return func(c *Client) {
 		c.baseURL = baseURL
 	}
@@ -91,7 +102,7 @@ func WithBaseURL(baseURL string) ClientOption {
 // WithCredentials sets the credentials sent to the endpoints requiring
 // authentication - every write and admin endpoint. Use [Client.AuthCheck] to
 // find out whether the API accepts them.
-func WithCredentials(username, password string) ClientOption {
+func WithCredentials(username, password string) Option {
 	return func(c *Client) {
 		c.username, c.password = username, password
 	}
@@ -99,17 +110,17 @@ func WithCredentials(username, password string) ClientOption {
 
 // Client is an ASHCAM API client. It is safe for concurrent use.
 type Client struct {
-	httpClient HTTPClient
+	httpClient *http.Client
 	baseURL    string
 	username   string
 	password   string
 }
 
-// NewClient returns a [Client] talking to [DefaultBaseURL] over
-// [net/http.DefaultClient], with no credentials.
-func NewClient(options ...ClientOption) *Client {
+// NewClient returns a [Client] talking to [DefaultBaseURL], with no
+// credentials.
+func NewClient(options ...Option) *Client {
 	client := &Client{
-		httpClient: http.DefaultClient,
+		httpClient: defaultHTTPClient,
 		baseURL:    DefaultBaseURL,
 	}
 
@@ -125,9 +136,9 @@ type requestBody struct {
 	contentType string
 }
 
-// do sends a request to path, relative to the client base URL, and returns the
-// response with its body still open unless an error is returned.
-func (c *Client) do(ctx context.Context, method, path string, body *requestBody) (*http.Response, error) {
+// do sends a single request to path, relative to the client base URL, and
+// returns the response body.
+func (c *Client) do(ctx context.Context, method, path string, body *requestBody) ([]byte, error) {
 	url := c.baseURL + path
 
 	var reader io.Reader
@@ -144,7 +155,7 @@ func (c *Client) do(ctx context.Context, method, path string, body *requestBody)
 		req.Header.Set("Content-Type", body.contentType)
 	}
 
-	if c.username != "" || c.password != "" {
+	if c.username != "" {
 		req.Header.Set("username", c.username)
 		req.Header.Set("password", c.password)
 	}
@@ -153,9 +164,9 @@ func (c *Client) do(ctx context.Context, method, path string, body *requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("unable to do %s %s request: %w", method, url, err)
 	}
+	defer res.Body.Close()
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		defer res.Body.Close()
 		data, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 		// Drain the rest of the body, else the connection can't be reused.
 		io.Copy(io.Discard, res.Body)
@@ -167,53 +178,52 @@ func (c *Client) do(ctx context.Context, method, path string, body *requestBody)
 		}
 	}
 
-	return res, nil
-}
-
-func get[T any](ctx context.Context, c *Client, path string) (T, error) {
-	var v T
-
-	res, err := c.do(ctx, http.MethodGet, path, nil)
-	if err != nil {
-		return v, err
-	}
-	defer res.Body.Close()
-
-	if err := json.NewDecoder(res.Body).Decode(&v); err != nil {
-		return v, fmt.Errorf("unable to decode %s response: %w", path, err)
-	}
-
-	// The decoder stops at the closing brace, so it never reaches EOF - the
-	// connection can only be reused once the rest of the body is drained.
-	io.Copy(io.Discard, res.Body)
-
-	return v, nil
-}
-
-// raw returns the response body as-is. The API doesn't document the payload
-// returned by its write and admin endpoints, so it's left to the caller to
-// interpret.
-func (c *Client) raw(ctx context.Context, method, path string, body *requestBody) ([]byte, error) {
-	res, err := c.do(ctx, method, path, body)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
 	data, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, fmt.Errorf("unable to read %s %s response: %w", method, path, err)
+		return nil, fmt.Errorf("unable to read %s %s response: %w", method, url, err)
 	}
 
 	return data, nil
 }
 
-// rawJSON sends v as the JSON payload of a write endpoint.
-func (c *Client) rawJSON(ctx context.Context, method, path string, v any) ([]byte, error) {
+// read GETs path, up to three times: a transport error or a status above 500
+// is what the API's outages look like, anything else is final.
+func (c *Client) read(ctx context.Context, path string) ([]byte, error) {
+	var (
+		data []byte
+		err  error
+	)
+	for range 3 {
+		data, err = c.do(ctx, http.MethodGet, path, nil)
+		apiErr, isAPIErr := errors.AsType[*APIError](err)
+		if err == nil || ctx.Err() != nil || (isAPIErr && apiErr.StatusCode <= http.StatusInternalServerError) {
+			break
+		}
+	}
+	return data, err
+}
+
+func get[T any](ctx context.Context, c *Client, path string) (T, error) {
+	var v T
+
+	data, err := c.read(ctx, path)
+	if err != nil {
+		return v, err
+	}
+
+	if err := json.Unmarshal(data, &v); err != nil {
+		return v, fmt.Errorf("unable to decode %s response: %w", path, err)
+	}
+
+	return v, nil
+}
+
+// writeJSON sends v as the JSON payload of a write endpoint.
+func (c *Client) writeJSON(ctx context.Context, method, path string, v any) ([]byte, error) {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("unable to marshal %s request body: %w", path, err)
 	}
 	body := &requestBody{reader: bytes.NewReader(data), contentType: "application/json"}
-	return c.raw(ctx, method, path, body)
+	return c.do(ctx, method, path, body)
 }
