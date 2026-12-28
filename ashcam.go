@@ -190,14 +190,22 @@ func (c *Client) send(ctx context.Context, method, url string, body *requestBody
 	return data, nil
 }
 
-// read GETs url, up to three times: a transport error or a status above 500
+// read GETs url, up to three times with a pause in between: a transport error or a status above 500
 // is what the API's outages look like, anything else is final.
 func (c *Client) read(ctx context.Context, url string) ([]byte, error) {
 	var (
 		data []byte
 		err  error
 	)
-	for range 3 {
+	for attempt := range 3 {
+		// An API that struggles gets a pause before the next try.
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return data, err
+			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+			}
+		}
 		data, err = c.send(ctx, http.MethodGet, url, nil)
 		apiErr, isAPIErr := errors.AsType[*APIError](err)
 		if err == nil || ctx.Err() != nil || (isAPIErr && apiErr.StatusCode <= http.StatusInternalServerError) {

@@ -230,6 +230,18 @@ func TestReadsRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("after a pause the context can end", func(t *testing.T) {
+		client, srv := newTestClient(t, outage)
+		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := client.Webcams(ctx)
+		// The second try comes 250 ms after the first, the third would come 500 ms later.
+		if apiErr, ok := errors.AsType[*APIError](err); !ok || apiErr.StatusCode != 522 || len(srv.requests) != 2 || time.Since(start) < 250*time.Millisecond {
+			t.Errorf("got error %v after %d requests in %s", err, len(srv.requests), time.Since(start))
+		}
+	})
+
 	t.Run("not once the context is done", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var attempts atomic.Int64
