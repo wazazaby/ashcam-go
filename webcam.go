@@ -102,6 +102,11 @@ func (w *Webcam) UnmarshalJSON(b []byte) error {
 		CurrentThumbImageURL:  wire.CurrentThumbImageURL,
 		Sun:                   wire.Sun,
 	}
+	// The newest image comes without its sun data, the one of the webcam is
+	// close enough to tell day from night.
+	sun := w.Sun
+	sun.Time = w.NewestImage.Time
+	w.NewestImage.TimeOfDay = cmp.Or(sun.TimeOfDay(), w.NewestImage.TimeOfDay)
 	return nil
 }
 

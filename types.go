@@ -37,8 +37,8 @@ func (y yesNo) MarshalJSON() ([]byte, error) {
 // only knows for the webcams it has coordinates for.
 //
 // The indicator of the API is wrong for part of each day, see [Sun.TimeOfDay].
-// An [Image] that comes with its [Sun] is corrected from it. The newest image
-// in a [Webcam] comes without, and keeps the indicator as is.
+// An [Image] is corrected from the [Sun] it comes with, the newest image of a
+// [Webcam] from the one of its webcam.
 type TimeOfDay uint8
 
 const (
@@ -139,13 +139,18 @@ func (s Sun) TimeOfDay() TimeOfDay {
 	if s.Time.IsZero() || s.Sunrise.IsZero() || s.Sunset.IsZero() {
 		return UnknownTimeOfDay
 	}
-	const day = 24 * time.Hour
-	sinceSunrise := (s.Time.Sub(s.Sunrise)%day + day) % day
-	daylight := (s.Sunset.Sub(s.Sunrise)%day + day) % day
-	if sinceSunrise < daylight {
+	if (s.Time.Sub(s.Sunrise)%day+day)%day < s.Daylight() {
 		return Day
 	}
 	return Night
+}
+
+const day = 24 * time.Hour
+
+// Daylight returns how long the day lasts, from Sunrise to Sunset. The API can
+// give the sunset before the sunrise, see [Sun.TimeOfDay].
+func (s Sun) Daylight() time.Duration {
+	return (s.Sunset.Sub(s.Sunrise)%day + day) % day
 }
 
 func (s *Sun) UnmarshalJSON(b []byte) error {

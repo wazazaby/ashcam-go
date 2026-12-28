@@ -87,7 +87,8 @@ The API is flaky and has a few traps, all verified against the live instances:
 - the day or night indicator of an image is computed against the sunrise and
   sunset of the UTC date, so an afternoon image west of Greenwich is flagged as
   night. `Image.TimeOfDay` is corrected from the sun data that comes with the
-  image, and `Sun.TimeOfDay()` gets it right for a webcam.
+  image or its webcam, and `Sun.TimeOfDay()` gets it right for a webcam.
+  `Sun.Daylight()` is how long the day lasts.
 - a webcam without images comes with today as its first and last image dates.
   `Webcam.FirstImage` and `Webcam.LastImage` are zero instead.
 

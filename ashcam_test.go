@@ -508,12 +508,13 @@ func TestDecodeWebcams(t *testing.T) {
 		FirstImage:  time.Date(2024, 3, 12, 22, 21, 54, 0, time.UTC),
 		LastImage:   time.Date(2025, 3, 31, 5, 51, 26, 0, time.UTC),
 		NewestImage: Image{
-			ID:        36974963,
-			MD5:       "202aa82b",
-			URL:       "https://example.org/i.jpg",
-			Time:      time.Date(2025, 3, 31, 5, 51, 26, 0, time.UTC),
-			Newest:    true,
-			TimeOfDay: Day,
+			ID:     36974963,
+			MD5:    "202aa82b",
+			URL:    "https://example.org/i.jpg",
+			Time:   time.Date(2025, 3, 31, 5, 51, 26, 0, time.UTC),
+			Newest: true,
+			// Flagged as day, the sun of the webcam says otherwise.
+			TimeOfDay: Night,
 			Interest:  Uninteresting,
 		},
 		ClearImageURL:         "https://example.org/clear.jpg",
@@ -1108,6 +1109,11 @@ func TestSunTimeOfDay(t *testing.T) {
 	}
 	if got := (Sun{Time: time.Unix(150_000, 0), Sunrise: sunrise, Sunset: sunset.Add(-24 * time.Hour)}).TimeOfDay(); got != Night {
 		t.Errorf("got %s with the sunset of the day before, want night", got)
+	}
+	for _, sun := range []Sun{{Sunrise: sunrise, Sunset: sunset}, {Sunrise: sunrise, Sunset: sunset.Add(-24 * time.Hour)}, {Sunrise: sunrise, Sunset: sunset.Add(48 * time.Hour)}} {
+		if got := sun.Daylight(); got != 40_000*time.Second {
+			t.Errorf("got %s of daylight for %+v, want 40000 seconds", got, sun)
+		}
 	}
 	for _, sun := range []Sun{{}, {Sunrise: sunrise, Sunset: sunset}, {Time: sunrise, Sunset: sunset}, {Time: sunrise, Sunrise: sunrise}} {
 		if got := sun.TimeOfDay(); got != UnknownTimeOfDay {
