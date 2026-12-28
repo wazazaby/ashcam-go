@@ -248,14 +248,13 @@ func TestReadsRetry(t *testing.T) {
 	t.Run("not the writes", func(t *testing.T) {
 		calls := map[string]func(*Client) error{
 			"upload": func(c *Client) error {
-				_, err := c.UploadImage(t.Context(), ImageUpload{Image: strings.NewReader("x")})
-				return err
+				return errOf(c.UploadImage(t.Context(), ImageUpload{Image: strings.NewReader("x")}))
 			},
-			"housekeep": func(c *Client) error { _, err := c.Housekeep(t.Context()); return err },
-			"purge":     func(c *Client) error { _, err := c.PurgeImages(t.Context(), 1); return err },
-			"clear":     func(c *Client) error { _, err := c.AssignClearImage(t.Context(), "a", "1"); return err },
-			"interest":  func(c *Client) error { _, err := c.SetInterest(t.Context(), "1", Interesting); return err },
-			"webcam":    func(c *Client) error { _, err := c.CreateOrUpdateWebcam(t.Context(), WebcamInput{}); return err },
+			"housekeep": func(c *Client) error { return errOf(c.Housekeep(t.Context())) },
+			"purge":     func(c *Client) error { return errOf(c.PurgeImages(t.Context(), 1)) },
+			"clear":     func(c *Client) error { return errOf(c.AssignClearImage(t.Context(), "a", "1")) },
+			"interest":  func(c *Client) error { return errOf(c.SetInterest(t.Context(), "1", Interesting)) },
+			"webcam":    func(c *Client) error { return errOf(c.CreateOrUpdateWebcam(t.Context(), WebcamInput{})) },
 		}
 		for name, call := range calls {
 			client, srv := newTestClient(t, outage)
