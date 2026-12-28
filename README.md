@@ -61,10 +61,10 @@ Those endpoints have no documented response payload, so they return the raw body
 as `[]byte`.
 
 The API runs on two instances, and they are not interchangeable. Both serve the
-same webcam catalog, but each has its own database: `DefaultBaseURL` (the
-default) keeps the full image archive, while `AVOBaseURL` - the Alaska Volcano
-Observatory one - only keeps a deep archive for the Alaska and Yellowstone
-webcams, and its image IDs are unrelated to the other instance's.
+same webcam catalog, but each has its own database: `DefaultBaseURL` is the
+default, `AVOBaseURL` the Alaska Volcano Observatory one, and the image IDs of
+one are unrelated to the other's. Both keep about a month of images, and only
+a handful of older ones.
 
 ```go
 client := ashcam.NewClient(ashcam.WithBaseURL(ashcam.AVOBaseURL))
@@ -84,6 +84,10 @@ The API is flaky and has a few traps, all verified against the live instances:
   the whole range and cuts it itself. Keep the range short, or use `ImagesSeq`.
 - 95 webcams have no coordinates, and the API's area query rounds the others to
   the degree. `Near` works from the exact ones and leaves the 95 out.
+- the day or night indicator of an image is computed against the sunrise and
+  sunset of the UTC date, so an afternoon image west of Greenwich is flagged as
+  night. `Image.TimeOfDay` is corrected from the sun data that comes with the
+  image, and `Sun.TimeOfDay()` gets it right for a webcam.
 - a webcam without images comes with today as its first and last image dates.
   `Webcam.FirstImage` and `Webcam.LastImage` are zero instead.
 

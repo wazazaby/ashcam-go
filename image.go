@@ -60,7 +60,7 @@ func (i *Image) UnmarshalJSON(b []byte) error {
 		URL:        wire.URL,
 		Time:       unix(wire.Time),
 		Newest:     bool(wire.Newest),
-		TimeOfDay:  wire.TimeOfDay,
+		TimeOfDay:  cmp.Or(wire.Sun.TimeOfDay(), wire.TimeOfDay),
 		Interest:   wire.Interest,
 		Sun:        wire.Sun,
 	}
@@ -81,7 +81,7 @@ type ImageQuery struct {
 	Limit int
 	// OldestFirst returns the oldest images first instead of the newest. The
 	// API can't combine it with a Limit, so [Client.Images] then downloads the
-	// whole range before cutting it, and a busy webcam weighs 13 MB a year:
+	// whole range before cutting it, and a busy webcam weighs 13 MB a month:
 	// keep the range short, or use [Client.ImagesSeq].
 	OldestFirst bool
 }

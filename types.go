@@ -35,6 +35,10 @@ func (y yesNo) MarshalJSON() ([]byte, error) {
 
 // TimeOfDay tells whether an image was taken by day or by night, which the API
 // only knows for the webcams it has coordinates for.
+//
+// The indicator of the API is wrong for part of each day, see [Sun.TimeOfDay].
+// An [Image] that comes with its [Sun] is corrected from it. The newest image
+// in a [Webcam] comes without, and keeps the indicator as is.
 type TimeOfDay uint8
 
 const (
@@ -125,14 +129,20 @@ type Sun struct {
 	Sunset  time.Time
 }
 
-// TimeOfDay tells whether Time falls between Sunrise and Sunset. It is the
-// fallback for the images the API gives no [Image.TimeOfDay] for, and tells
-// whether it is currently day at a webcam.
+// TimeOfDay tells whether Time is by day or by night, and so whether it is
+// currently day at a webcam.
+//
+// The API computes Sunrise and Sunset for the UTC date of Time, not for the
+// local day: west of Greenwich they are the next ones for the whole afternoon.
+// Only their time of day is used here, they move by a few minutes a day.
 func (s Sun) TimeOfDay() TimeOfDay {
-	switch {
-	case s.Time.IsZero() || s.Sunrise.IsZero() || s.Sunset.IsZero():
+	if s.Time.IsZero() || s.Sunrise.IsZero() || s.Sunset.IsZero() {
 		return UnknownTimeOfDay
-	case !s.Time.Before(s.Sunrise) && s.Time.Before(s.Sunset):
+	}
+	const day = 24 * time.Hour
+	sinceSunrise := (s.Time.Sub(s.Sunrise)%day + day) % day
+	daylight := (s.Sunset.Sub(s.Sunrise)%day + day) % day
+	if sinceSunrise < daylight {
 		return Day
 	}
 	return Night

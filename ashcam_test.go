@@ -1251,15 +1251,51 @@ func TestVolcanoes(t *testing.T) {
 }
 
 func TestSunTimeOfDay(t *testing.T) {
-	sunrise, sunset := time.Unix(1000, 0), time.Unix(2000, 0)
-	for at, want := range map[int64]TimeOfDay{999: Night, 1000: Day, 1500: Day, 1999: Day, 2000: Night, 3000: Night} {
+	const day = 24 * 60 * 60
+	sunrise, sunset := time.Unix(100_000, 0), time.Unix(140_000, 0)
+	for at, want := range map[int64]TimeOfDay{
+		99_999: Night, 100_000: Day, 120_000: Day, 139_999: Day, 140_000: Night, 150_000: Night,
+		// The sunrise and sunset of another day stand for those of every day.
+		120_000 - day: Day, 120_000 + 3*day: Day, 99_999 - day: Night, 140_000 + day: Night, 100_000 - 2*day: Day,
+	} {
 		if got := (Sun{Time: time.Unix(at, 0), Sunrise: sunrise, Sunset: sunset}).TimeOfDay(); got != want {
 			t.Errorf("at %d: got %s, want %s", at, got, want)
 		}
 	}
+	// A sunset given before its sunrise is the one of the day before.
+	if got := (Sun{Time: time.Unix(120_000, 0), Sunrise: sunrise, Sunset: sunset.Add(-24 * time.Hour)}).TimeOfDay(); got != Day {
+		t.Errorf("got %s with the sunset of the day before, want day", got)
+	}
+	if got := (Sun{Time: time.Unix(150_000, 0), Sunrise: sunrise, Sunset: sunset.Add(-24 * time.Hour)}).TimeOfDay(); got != Night {
+		t.Errorf("got %s with the sunset of the day before, want night", got)
+	}
 	for _, sun := range []Sun{{}, {Sunrise: sunrise, Sunset: sunset}, {Time: sunrise, Sunset: sunset}, {Time: sunrise, Sunrise: sunrise}} {
 		if got := sun.TimeOfDay(); got != UnknownTimeOfDay {
 			t.Errorf("got %s for %+v, want unknown", got, sun)
+		}
+	}
+}
+
+// The API flags an image as night when it is before the sunrise of its UTC
+// date, which is the afternoon in Hawaii.
+func TestDecodeImageTimeOfDay(t *testing.T) {
+	const payload = `{"images":[{
+		"imageId":1,"imageTimestamp":1798416123,"isNighttimeInd":"Y",
+		"suninfo":{"time_in_unixtime":1798416123,"civil_twilight_sunrise_unixtime":1798475396,"civil_twilight_sunset_unixtime":1798517749}
+	},{
+		"imageId":2,"imageTimestamp":1798440000,"isNighttimeInd":"N",
+		"suninfo":{"time_in_unixtime":1798440000,"civil_twilight_sunrise_unixtime":1798475396,"civil_twilight_sunset_unixtime":1798517749}
+	},{
+		"imageId":3,"imageTimestamp":1798416123,"isNighttimeInd":"Y","suninfo":{"time_in_unixtime":1798416123}
+	}]}`
+	client, _ := newTestClient(t, response{body: payload})
+	images, err := client.RecentImages(t.Context(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []TimeOfDay{Day, Night, Night} {
+		if images[i].TimeOfDay != want {
+			t.Errorf("image %d: got %s, want %s", images[i].ID, images[i].TimeOfDay, want)
 		}
 	}
 }
