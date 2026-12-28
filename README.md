@@ -1,6 +1,8 @@
 # ashcam-go
 
-Go client for the USGS ASHCAM API -> https://avo-volcview.wr.usgs.gov/ashcam-api/. Standard library only.
+Go client for the [USGS Ashcam API](https://volcview.wr.usgs.gov/ashcam-api/): volcano webcams and their images. Go 1.26+, standard library only.
+
+    go get github.com/wazazaby/ashcam-go
 
 ```go
 client := ashcam.NewClient()
@@ -12,40 +14,33 @@ images, err := client.Images(ctx, "akunIsland-N", ashcam.ImageQuery{
 })
 ```
 
-Dates are `time.Time` in UTC, zero when the API has none to give. An image knows
-its `TimeOfDay` (`ashcam.Day`, `ashcam.Night`) and its `Interest`
-(`ashcam.Interesting` when it shows volcanic activity).
+## Reads
 
-A few helpers sit on top of the API:
+| Call | Returns |
+| --- | --- |
+| `Webcams`, `Webcam` | the catalog, or one webcam |
+| `Images` | the images of a webcam, newest first, narrowed by `ImageQuery` |
+| `ImagesSeq` | the same as an iterator, a stretch at a time |
+| `RecentImages`, `InterestingImages`, `UninterestingImages` | images across all webcams |
+| `Watch` | an iterator over the new images of a webcam, polled at an interval |
+| `Download` | the bytes behind an image URL |
+| `WebcamsGeoJSON` | the catalog as raw GeoJSON |
+
+Helpers that make no request:
 
 ```go
-// The JPEG behind an image URL, with the same retries as the other reads.
-jpeg, err := client.Download(ctx, images[0].URL)
-
-// A long range a stretch at a time, without loading it whole.
-for image, err := range client.ImagesSeq(ctx, "kilauea-kw-cam", ashcam.ImageQuery{OldestFirst: true}) {
-    if err != nil {
-        return err
-    }
-    ...
-}
-
-// Each new image of a webcam, checking every minute until ctx is done.
-for image, err := range client.Watch(ctx, "kilauea-kw-cam", time.Minute) {
-    ...
-}
-
-// The catalog by volcano, and around a point (30 km here).
-volcanoes := ashcam.Volcanoes(webcams)
-near := ashcam.Near(webcams, 19.421, -155.287, 30)
-
-// Day or night at a webcam right now, from its sunrise and sunset.
-if webcam.Sun.TimeOfDay() == ashcam.Day {
-    ...
-}
+volcanoes := ashcam.Volcanoes(webcams)             // the catalog by volcano
+near := ashcam.Near(webcams, 19.421, -155.287, 30) // within 30 km, nearest first
+km := webcam.DistanceTo(19.421, -155.287)
+day := webcam.Sun.TimeOfDay() == ashcam.Day        // right now at the webcam
+length := webcam.Sun.Daylight()
 ```
 
-Every write and admin endpoint needs credentials:
+Dates are `time.Time`, zero when the API has none. An image has a `TimeOfDay` (`Day`, `Night`, `UnknownTimeOfDay`) and an `Interest`.
+
+## Writes
+
+Every write and admin call needs credentials and returns the raw response body:
 
 ```go
 client := ashcam.NewClient(ashcam.WithCredentials(username, password))
@@ -57,47 +52,33 @@ _, err := client.UploadImage(ctx, ashcam.ImageUpload{
 })
 ```
 
-Those endpoints have no documented response payload, so they return the raw body
-as `[]byte`.
+## Options
 
-The API runs on two instances, and they are not interchangeable. Both serve the
-same webcam catalog, but each has its own database: `DefaultBaseURL` is the
-default, `AVOBaseURL` the Alaska Volcano Observatory one, and the image IDs of
-one are unrelated to the other's. Both keep about a month of images, and only
-a handful of older ones.
+- `WithBaseURL`: `DefaultBaseURL` or `AVOBaseURL`. Both serve the same catalog from separate databases, so image IDs differ between them. `Image.MD5` is the same on both.
+- `WithCredentials`: sent only to the base URL, never to an image URL elsewhere.
+- `WithHTTPClient`: the default one gives up when response headers take more than 15 seconds.
 
-```go
-client := ashcam.NewClient(ashcam.WithBaseURL(ashcam.AVOBaseURL))
-```
+## Errors
 
-## What the client handles for you
+A non 2xx response is an `*ashcam.APIError` with `Method`, `URL`, `StatusCode` and `Body`. It matches:
 
-The API is flaky and has a few traps, all verified against the live instances:
-
-- about one request in ten hangs for 20 seconds then fails with a 522. Read
-  methods try up to three times, and the default HTTP client gives up on a
-  request whose headers take more than 15 seconds. Write methods are never
-  retried. Bring your own `*http.Client` with `WithHTTPClient` for other timeouts.
-- an unknown webcam code or image identifier is answered with an empty 500, not
-  a 404. That is `ashcam.ErrRejected`, and it is not retried.
-- `OldestFirst` with a `Limit` is a 500 on the API side, so `Images` downloads
-  the whole range and cuts it itself. Keep the range short, or use `ImagesSeq`.
-- 95 webcams have no coordinates, and the API's area query rounds the others to
-  the degree. `Near` works from the exact ones and leaves the 95 out.
-- the day or night indicator of an image is computed against the sunrise and
-  sunset of the UTC date, so an afternoon image west of Greenwich is flagged as
-  night. `Image.TimeOfDay` is corrected from the sun data that comes with the
-  image or its webcam, and `Sun.TimeOfDay()` gets it right for a webcam.
-  `Sun.Daylight()` is how long the day lasts.
-- a webcam without images comes with today as its first and last image dates.
-  `Webcam.FirstImage` and `Webcam.LastImage` are zero instead.
-
-A non 2xx response gives an `*ashcam.APIError`, which matches
-`ashcam.ErrNotAuthorized` on 401/403, `ashcam.ErrNotFound` on 404 and
-`ashcam.ErrRejected` on an empty 500:
+- `ashcam.ErrNotAuthorized` on 401 and 403
+- `ashcam.ErrNotFound` on 404
+- `ashcam.ErrRejected` on an empty 500, which is how the API answers an unknown webcam code or image identifier
 
 ```go
 if apiErr, ok := errors.AsType[*ashcam.APIError](err); ok {
     log.Printf("%s failed with %d: %s", apiErr.URL, apiErr.StatusCode, apiErr.Body)
 }
 ```
+
+A request cut short by its context returns an error that wraps the context's cause.
+
+## API quirks the client handles
+
+- About one request in ten hangs, then fails with a 522. Reads try three times, 250 ms then 500 ms apart. Writes and `ErrRejected` are never retried.
+- `OldestFirst` with a `Limit` is a 500 on the API side. `Images` downloads the whole range and cuts it itself: keep the range short or use `ImagesSeq`.
+- The API flags an image as night against the sunrise and sunset of its UTC date, so afternoons west of Greenwich are flagged as night. `Image.TimeOfDay` is corrected from the sun data of the image, or of its webcam for `Webcam.NewestImage`.
+- 95 of the 467 webcams have no coordinates (December 2026). They have no sun data, their `TimeOfDay` is the API's flag, and `Near` leaves them out.
+- A webcam without images comes with today as its first and last image dates. `Webcam.FirstImage` and `Webcam.LastImage` are zero instead.
+- The API keeps about a month of images.
