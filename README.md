@@ -1,6 +1,6 @@
 # ashcam-go
 
-Go client for the [USGS Ashcam API](https://volcview.wr.usgs.gov/ashcam-api/): volcano webcams and their images. Go 1.26+, standard library only.
+Go client for the [USGS Ashcam API](https://volcview.wr.usgs.gov/ashcam-api/): volcano webcams and their images. Go 1.27+, standard library only.
 
     go get github.com/wazazaby/ashcam-go
 

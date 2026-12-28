@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -36,7 +37,7 @@ func newTestClient(t *testing.T, responses ...response) (*Client, *server) {
 	t.Helper()
 
 	srv := &server{responses: responses}
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
 		res := srv.responses[min(len(srv.requests), len(srv.responses)-1)]
 		srv.requests = append(srv.requests, r)
@@ -44,9 +45,14 @@ func newTestClient(t *testing.T, responses ...response) (*Client, *server) {
 		w.WriteHeader(cmp.Or(res.status, http.StatusOK))
 		w.Write([]byte(res.body))
 	}))
-	t.Cleanup(httpSrv.Close)
 
-	return NewClient(WithBaseURL(httpSrv.URL), WithCredentials("user", "pass")), srv
+	return NewClient(WithHTTPClient(httpSrv.Client()), WithBaseURL(httpSrv.URL), WithCredentials("user", "pass")), srv
+}
+
+// bubble runs a subtest on a fake clock, so that pauses take no time and last exactly as long as asked.
+func bubble(t *testing.T, name string, f func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { synctest.Test(t, f) })
 }
 
 func equalJSON(t *testing.T, want, got string) {
@@ -195,7 +201,7 @@ func TestErrorStatuses(t *testing.T) {
 func TestReadsRetry(t *testing.T) {
 	outage := response{status: 522, body: "error code: 522"}
 
-	t.Run("until it works", func(t *testing.T) {
+	bubble(t, "until it works", func(t *testing.T) {
 		client, srv := newTestClient(t, outage, response{status: http.StatusBadGateway}, response{body: `{"webcams":[{"webcamCode":"a"}]}`})
 		webcams, err := client.Webcams(t.Context())
 		if err != nil || len(webcams) != 1 || len(srv.requests) != 3 {
@@ -203,18 +209,19 @@ func TestReadsRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("three times at most", func(t *testing.T) {
+	bubble(t, "three times at most", func(t *testing.T) {
 		client, srv := newTestClient(t, outage)
+		start := time.Now()
 		_, err := client.WebcamsGeoJSON(t.Context(), GeoArea{})
 		apiErr, ok := errors.AsType[*APIError](err)
-		if !ok || apiErr.StatusCode != 522 || len(srv.requests) != 3 {
-			t.Errorf("got error %v after %d requests", err, len(srv.requests))
+		if !ok || apiErr.StatusCode != 522 || len(srv.requests) != 3 || time.Since(start) != 750*time.Millisecond {
+			t.Errorf("got error %v after %d requests in %s", err, len(srv.requests), time.Since(start))
 		}
 	})
 
-	t.Run("on a transport error", func(t *testing.T) {
+	bubble(t, "on a transport error", func(t *testing.T) {
 		var attempts atomic.Int64
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if attempts.Add(1) == 1 {
 				conn, _, _ := w.(http.Hijacker).Hijack()
 				conn.Close()
@@ -222,22 +229,21 @@ func TestReadsRetry(t *testing.T) {
 			}
 			w.Write([]byte(`{"images":[{"imageId":7}]}`))
 		}))
-		defer srv.Close()
 
-		images, err := NewClient(WithBaseURL(srv.URL)).RecentImages(t.Context(), 1)
+		images, err := NewClient(WithHTTPClient(srv.Client()), WithBaseURL(srv.URL)).RecentImages(t.Context(), 1)
 		if err != nil || len(images) != 1 || attempts.Load() != 2 {
 			t.Errorf("got %d images, error %v after %d requests", len(images), err, attempts.Load())
 		}
 	})
 
-	t.Run("after a pause the context can end", func(t *testing.T) {
+	bubble(t, "after a pause the context can end", func(t *testing.T) {
 		client, srv := newTestClient(t, outage)
 		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 		defer cancel()
 		start := time.Now()
 		_, err := client.Webcams(ctx)
 		// The second try comes 250 ms after the first, the third would come 500 ms later.
-		if apiErr, ok := errors.AsType[*APIError](err); !ok || apiErr.StatusCode != 522 || len(srv.requests) != 2 || time.Since(start) < 250*time.Millisecond {
+		if apiErr, ok := errors.AsType[*APIError](err); !ok || apiErr.StatusCode != 522 || len(srv.requests) != 2 || time.Since(start) != 400*time.Millisecond {
 			t.Errorf("got error %v after %d requests in %s", err, len(srv.requests), time.Since(start))
 		}
 	})
@@ -649,6 +655,10 @@ func TestStrings(t *testing.T) {
 }
 
 func TestDownload(t *testing.T) {
+	synctest.Test(t, testDownload)
+}
+
+func testDownload(t *testing.T) {
 	client, srv := newTestClient(t, response{status: 522}, response{body: "jpeg-data"})
 
 	data, err := client.Download(t.Context(), client.baseURL+"/images/webcams//a/1.jpg")
@@ -662,9 +672,8 @@ func TestDownload(t *testing.T) {
 
 	// Credentials stay with the API, even for a host that only starts like it.
 	var header http.Header
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { header = r.Header }))
-	defer other.Close()
-	elsewhere := NewClient(WithBaseURL(other.URL[:len(other.URL)-1]), WithCredentials("user", "pass"))
+	other := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { header = r.Header }))
+	elsewhere := NewClient(WithHTTPClient(other.Client()), WithBaseURL(other.URL[:len(other.URL)-1]), WithCredentials("user", "pass"))
 	if _, err := elsewhere.Download(t.Context(), other.URL+"/1.jpg"); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +702,7 @@ type archive struct {
 func (a *archive) client(t *testing.T) *Client {
 	t.Helper()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.paths = append(a.paths, r.URL.Path)
 		if r.URL.Path == "/webcamApi/webcam/cam" {
 			fmt.Fprintf(w, `{"webcam":{"webcamCode":"cam","firstImageTimestamp":%d}}`, a.first)
@@ -738,9 +747,8 @@ func (a *archive) client(t *testing.T) *Client {
 		body.WriteString("]}")
 		w.Write([]byte(body.String()))
 	}))
-	t.Cleanup(srv.Close)
 
-	return NewClient(WithBaseURL(srv.URL))
+	return NewClient(WithHTTPClient(srv.Client()), WithBaseURL(srv.URL))
 }
 
 func collect(t *testing.T, seq func(func(Image, error) bool)) []int64 {
@@ -927,32 +935,34 @@ func TestWatch(t *testing.T) {
 		"a failed first check ends it": {on: publish(nil, 1), want: []int64{failed}, since: []int64{0}},
 	}
 	for name, test := range tests {
-		a := &archive{times: []int64{newest - 60, newest}, on: test.on}
-		var got []int64
-		for image, err := range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
-			if err == nil {
-				got = append(got, image.Time.Unix())
-			} else if got = append(got, failed); !errors.Is(err, ErrRejected) || image != (Image{}) {
-				t.Errorf("%s: got image %+v with error %v", name, image, err)
+		bubble(t, name, func(t *testing.T) {
+			a := &archive{times: []int64{newest - 60, newest}, on: test.on}
+			var got []int64
+			for image, err := range a.client(t).Watch(t.Context(), "cam", time.Millisecond) {
+				if err == nil {
+					got = append(got, image.Time.Unix())
+				} else if got = append(got, failed); !errors.Is(err, ErrRejected) || image != (Image{}) {
+					t.Errorf("got image %+v with error %v", image, err)
+				}
+				if len(got) == test.stop {
+					break
+				}
 			}
-			if len(got) == test.stop {
-				break
-			}
-		}
 
-		var since []int64
-		for i, r := range a.ranges {
-			since = append(since, r[0])
-			if want := map[bool]string{true: "/newestFirst/1", false: "/oldestFirst/0"}[i == 0]; !strings.HasSuffix(a.paths[i], want) {
-				t.Errorf("%s: got request %s, want it to end with %s", name, a.paths[i], want)
+			var since []int64
+			for i, r := range a.ranges {
+				since = append(since, r[0])
+				if want := map[bool]string{true: "/newestFirst/1", false: "/oldestFirst/0"}[i == 0]; !strings.HasSuffix(a.paths[i], want) {
+					t.Errorf("got request %s, want it to end with %s", a.paths[i], want)
+				}
 			}
-		}
-		if !slices.Equal(got, test.want) || !slices.Equal(since, test.since) {
-			t.Errorf("%s: got %v from checks starting at %v, want %v from %v", name, got, since, test.want, test.since)
-		}
+			if !slices.Equal(got, test.want) || !slices.Equal(since, test.since) {
+				t.Errorf("got %v from checks starting at %v, want %v from %v", got, since, test.want, test.since)
+			}
+		})
 	}
 
-	t.Run("webcam without images", func(t *testing.T) {
+	bubble(t, "webcam without images", func(t *testing.T) {
 		start := time.Now().Unix()
 		a := &archive{on: func(a *archive, n int) bool {
 			if n > 1 {
@@ -972,7 +982,7 @@ func TestWatch(t *testing.T) {
 		}
 	})
 
-	t.Run("until the context is done", func(t *testing.T) {
+	bubble(t, "until the context is done", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		a := &archive{times: []int64{newest}, on: publish(map[int][]int64{2: {newest + 20}})}
 		images := 0
@@ -1003,14 +1013,14 @@ func TestWatch(t *testing.T) {
 		}
 	})
 
-	t.Run("at the given interval", func(t *testing.T) {
+	bubble(t, "at the given interval", func(t *testing.T) {
 		a := &archive{times: []int64{newest}, on: publish(map[int][]int64{3: {newest + 20}})}
 		start := time.Now()
 		for range a.client(t).Watch(t.Context(), "cam", 40*time.Millisecond) {
 			break
 		}
-		if elapsed := time.Since(start); elapsed < 80*time.Millisecond || elapsed > 2*time.Second {
-			t.Errorf("two checks took %s, want about 80ms", elapsed)
+		if elapsed := time.Since(start); elapsed != 80*time.Millisecond {
+			t.Errorf("two checks took %s, want 80ms", elapsed)
 		}
 	})
 }
