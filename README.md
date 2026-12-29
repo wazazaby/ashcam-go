@@ -38,6 +38,17 @@ length := webcam.Sun.Daylight()
 
 Dates are `time.Time`, zero when the API has none. An image has a `TimeOfDay` (`Day`, `Night`, `UnknownTimeOfDay`) and an `Interest`.
 
+## Clarity
+
+A night image is black and a foggy one shows nothing. The `clarity` package tells them from a view, from the image or from its thumbnail:
+
+```go
+import "github.com/wazazaby/ashcam-go/clarity"
+
+picture, _ := jpeg.Decode(bytes.NewReader(data))
+shows := clarity.Detail(picture) // 0 black, around 3 fog, clarity.Clear or more a view
+```
+
 ## Writes
 
 Every write and admin call needs credentials and returns the raw response body:
