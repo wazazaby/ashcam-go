@@ -219,6 +219,14 @@ func TestReadsRetry(t *testing.T) {
 		}
 	})
 
+	bubble(t, "not a request that can't be built", func(t *testing.T) {
+		start := time.Now()
+		_, err := NewClient(WithBaseURL("http://ashcam\n")).Webcams(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "unable to create") || time.Since(start) != 0 {
+			t.Errorf("got error %v in %s", err, time.Since(start))
+		}
+	})
+
 	bubble(t, "on a transport error", func(t *testing.T) {
 		var attempts atomic.Int64
 		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -140,10 +140,14 @@ type requestBody struct {
 // do sends a single request to path, relative to the client base URL, and
 // returns the response body.
 func (c *Client) do(ctx context.Context, method, path string, body *requestBody) ([]byte, error) {
-	return c.send(ctx, method, c.baseURL+path, body)
+	req, err := c.request(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	return c.send(req)
 }
 
-func (c *Client) send(ctx context.Context, method, url string, body *requestBody) ([]byte, error) {
+func (c *Client) request(ctx context.Context, method, url string, body *requestBody) (*http.Request, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = body.reader
@@ -163,7 +167,11 @@ func (c *Client) send(ctx context.Context, method, url string, body *requestBody
 		req.Header.Set("username", c.username)
 		req.Header.Set("password", c.password)
 	}
+	return req, nil
+}
 
+func (c *Client) send(req *http.Request) ([]byte, error) {
+	method, url := req.Method, req.URL.String()
 	res, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("unable to do %s %s request: %w", method, url, err)
@@ -193,10 +201,12 @@ func (c *Client) send(ctx context.Context, method, url string, body *requestBody
 // read GETs url, up to three times with a pause in between: a transport error or a status above 500
 // is what the API's outages look like, anything else is final.
 func (c *Client) read(ctx context.Context, url string) ([]byte, error) {
-	var (
-		data []byte
-		err  error
-	)
+	// A request that can't be built is not worth another try.
+	req, err := c.request(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
 	for attempt := range 3 {
 		// An API that struggles gets a pause before the next try.
 		if attempt > 0 {
@@ -206,7 +216,7 @@ func (c *Client) read(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
 			}
 		}
-		data, err = c.send(ctx, http.MethodGet, url, nil)
+		data, err = c.send(req)
 		apiErr, isAPIErr := errors.AsType[*APIError](err)
 		if err == nil || ctx.Err() != nil || (isAPIErr && apiErr.StatusCode <= http.StatusInternalServerError) {
 			break
