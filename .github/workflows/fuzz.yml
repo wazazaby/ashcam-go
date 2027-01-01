@@ -1,0 +1,28 @@
+name: fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # go test fuzzes one target of one package at a time.
+      - run: |
+          for pkg in $(go list ./...); do
+            for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz'); do
+              go test -run '^$' -fuzz "^$target\$" -fuzztime 3m "$pkg"
+            done
+          done
+      # An input that fails is written to testdata/fuzz: commit it to keep the case.
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: failing-inputs
+          path: "**/testdata/fuzz"
