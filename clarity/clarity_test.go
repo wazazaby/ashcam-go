@@ -97,3 +97,24 @@ func colored(gray *image.Gray) image.Image {
 	draw.Draw(picture, picture.Rect, gray, gray.Rect.Min, draw.Src)
 	return picture
 }
+
+// A picture of any size shows nothing, or 1 and more.
+func FuzzDetail(f *testing.F) {
+	f.Add(uint16(1), uint16(1), []byte{0})
+	f.Add(uint16(2), uint16(2), []byte{72, 73, 255, 0})
+	f.Add(uint16(301), uint16(7), []byte{200, 10})
+	f.Fuzz(func(t *testing.T, width, height uint16, pixels []byte) {
+		gray := image.NewGray(image.Rect(0, 0, int(width%1024), int(height%1024)))
+		for i := range gray.Pix {
+			if len(pixels) > 0 {
+				gray.Pix[i] = pixels[i%len(pixels)]
+			}
+		}
+		moved := gray.SubImage(gray.Rect.Inset(1))
+		for _, picture := range []image.Image{gray, moved} {
+			if shows := Detail(picture); math.IsNaN(shows) || shows < 0 || shows > 511 || (shows > 0 && shows < 1) {
+				t.Errorf("got %v for a picture of %v", shows, picture.Bounds())
+			}
+		}
+	})
+}

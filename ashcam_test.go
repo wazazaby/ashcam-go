@@ -1280,3 +1280,25 @@ func TestLive(t *testing.T) {
 		t.Errorf("got %d webcams from AVO, error %v", len(avo), err)
 	}
 }
+
+// Whatever the API answers, a webcam or an image decodes or gives an error.
+func FuzzDecode(f *testing.F) {
+	f.Add(`{"webcamCode":"a","latitude":61.3,"longitude":-152.2,"hasImages":"Y","firstImageTimestamp":1,"newestImage":{"imageId":1,"imageTimestamp":2,"isNighttimeInd":"N","interestingCode":"V"}}`)
+	f.Add(`{"imageId":"1","imageTimestamp":"soon","isNighttimeInd":"?","interestingCode":"U"}`)
+	f.Add(`{"sunrise":1,"sunset":2,"latitude":"61","hasImages":null}`)
+	f.Fuzz(func(t *testing.T, body string) {
+		var w Webcam
+		if json.Unmarshal([]byte(body), &w) == nil {
+			_, _ = w.Sun.Daylight(), w.Sun.TimeOfDay()
+			if _, err := json.Marshal(w); err != nil {
+				t.Errorf("unable to encode a decoded webcam, err: %v", err)
+			}
+		}
+		var i Image
+		if json.Unmarshal([]byte(body), &i) == nil {
+			if _, err := json.Marshal(i); err != nil {
+				t.Errorf("unable to encode a decoded image, err: %v", err)
+			}
+		}
+	})
+}
